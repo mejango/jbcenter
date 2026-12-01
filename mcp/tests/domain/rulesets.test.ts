@@ -6,7 +6,6 @@ import {
   accountingContextSchema,
   cashOutCurve,
   decayedWeight,
-  modelEconomics,
   prepareLaunchSchema,
   rulesetConfigSchema,
   rulesetConfigurationsSchema,
@@ -14,6 +13,7 @@ import {
   terminalConfigurationsSchema,
   toRulesetConfig,
 } from '../../src/domain/rulesets.js';
+import { modelEconomics } from '../../src/domain/economics.js';
 
 const owner = '0x1111111111111111111111111111111111111111';
 const terminal = '0x2222222222222222222222222222222222222222';
@@ -57,7 +57,22 @@ describe('explicit V6 configuration schemas', () => {
       rulesetConfigSchema.safeParse({ ...configuration(), weight: (1n << 112n).toString() })
         .success,
     ).toBe(false);
+    // Weights are amounts: strings only. Small fields such as duration also take a JSON number.
     expect(rulesetConfigSchema.safeParse({ ...configuration(), weight: 1000 }).success).toBe(false);
+    expect(rulesetConfigSchema.parse({ ...configuration(), duration: 86400 }).duration).toBe(
+      '86400',
+    );
+    // Identifiers range past 2^53: split project IDs and group IDs take strings only.
+    expect(splitSchema.safeParse({ ...split(), projectId: 7 }).success).toBe(false);
+    expect(splitSchema.parse({ ...split(), lockedUntil: 1700000000 }).lockedUntil).toBe(
+      '1700000000',
+    );
+    expect(
+      rulesetConfigSchema.safeParse({
+        ...configuration(),
+        splitGroups: [{ groupId: 1, splits: [split()] }],
+      }).success,
+    ).toBe(false);
   });
 
   it.each(['1.2', '-1', '1e18', '00', '', '9'.repeat(10000)])(
@@ -300,7 +315,7 @@ describe('exact hypothetical economics', () => {
     ).toThrow(/automatic cycles/);
   });
 
-  it('matches cash-out curve endpoints and staged floor rounding', () => {
+  it('matches cash out curve endpoints and staged floor rounding', () => {
     expect(cashOutCurve(1000n, 10n, 100n, 0n)).toBe(100n);
     expect(cashOutCurve(1000n, 10n, 100n, 5000n)).toBe(55n);
     expect(cashOutCurve(1000n, 100n, 100n, 9999n)).toBe(1000n);

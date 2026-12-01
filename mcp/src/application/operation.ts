@@ -70,7 +70,8 @@ function classification(
     return { kind: 'center-write', sources: ['center'] };
   if (effects.externalMutation) return { kind: 'metadata-write', sources: ['publication'] };
   if (REFERENCES.has(id)) return { kind: 'reference', sources: ['reference'] };
-  if (id === 'prepare_project_metadata') return { kind: 'prepare', sources: ['model'] };
+  if (id === 'prepare_project_metadata' || id === 'prepare_nft_metadata')
+    return { kind: 'prepare', sources: ['model'] };
   if (id === 'get_intent' || id === 'prepare_intent')
     return { kind: id === 'get_intent' ? 'read' : 'prepare', sources: ['center'] };
   if (id === 'search_projects') return { kind: 'read', sources: ['indexer', 'center'] };
@@ -79,8 +80,13 @@ function classification(
   if (INDEXED.has(id)) return { kind: 'read', sources: ['indexer'] };
   if (PLANS.has(id))
     return { kind: 'read', sources: id === 'inspect_plan' ? ['plan'] : ['plan', 'onchain'] };
-  if (id === 'model_economics') return { kind: 'read', sources: ['model'] };
+  if (id === 'model_economics') return { kind: 'read', sources: ['model', 'onchain'] };
   return { kind: id.startsWith('prepare_') ? 'prepare' : 'read', sources: ['onchain'] };
+}
+
+/** What a schema accepts, as JSON Schema: the one conversion REST, MCP and the chat all show. */
+export function inputJsonSchemaOf(schema: z.ZodObject): Record<string, unknown> {
+  return z.toJSONSchema(schema, { target: 'draft-7', io: 'input' });
 }
 
 export function operationWithSchema<S extends z.ZodObject>(
@@ -101,7 +107,7 @@ export function operationWithSchema<S extends z.ZodObject>(
     transaction: false,
     schema,
     get inputJsonSchema() {
-      return (inputJsonSchema ??= z.toJSONSchema(schema, { target: 'draft-7', io: 'input' }));
+      return (inputJsonSchema ??= inputJsonSchemaOf(schema));
     },
     effects: Object.freeze({ ...effects }),
     handler: async (input: unknown) => handler(schema.parse(input)),

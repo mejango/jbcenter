@@ -1,5 +1,10 @@
 import { BRAND_CSS, BRAND_ICON, FAVICON_LINK } from "../../branding.js";
 import type { OpenApiDocument, OpenApiOperation } from "./openapi.js";
+import { assetHref, hashedAssetName, type AssetNames } from "../web/assets.js";
+
+/** Hashed names for a deploy's docs script and the shared stylesheet, as mountAssets serves them. */
+export const docsAssetNames = (docsScript: string): AssetNames =>
+  ({ "docs.js": hashedAssetName("docs.js", docsScript), "api.css": hashedAssetName("api.css", apiDocsCss) });
 
 const escape = (value: unknown): string => String(value).replace(/[&<>"']/g, (character) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -20,10 +25,7 @@ ${BRAND_CSS}
  .schema-fields{display:block;width:100%;max-width:100%;overflow:auto;border-collapse:collapse;font-size:12px}.schema-fields td,.schema-fields th{text-align:left;vertical-align:top;padding:10px;border-bottom:1px solid #8885;overflow-wrap:anywhere}.schema-fields details{margin:10px 0}.endpoint h4{margin:24px 0 8px;font-weight:500}
 `;
 
-function authLabel(operation: OpenApiOperation): string {
-  const auth = operation["x-auth"] as { scheme?: string; ownerOnly?: boolean; requiredBotScopes?: string[] } | undefined;
-  return auth?.scheme === "public" ? "public" : auth?.ownerOnly ? "owner signature" : `signed ${auth?.requiredBotScopes?.join(", ") || "request"}`;
-}
+function authLabel(_operation: OpenApiOperation): string { return "public"; }
 
 type DocObject = Record<string, unknown>;
 const docObject = (value: unknown): DocObject => value && typeof value === "object" && !Array.isArray(value) ? value as DocObject : {};
@@ -54,44 +56,82 @@ function schemaFields(value: unknown, spec: OpenApiDocument, depth = 0): string 
   });
   return rows.length ? `<table class="schema-fields"><thead><tr><th>Field</th><th>Type</th><th>Details</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : `<p><code>${escape(schema.type ?? "See schema")}</code>${schema.description ? `: ${renderProse(schema.description)}` : ""}</p>`;
 }
-function endpointFields(operation: OpenApiOperation, spec: OpenApiDocument): string {
+function operationSchemas(operation: OpenApiOperation, spec: OpenApiDocument) {
   const parameters = Array.isArray(operation.parameters) ? operation.parameters.map(value => resolveDoc(value, spec)) : [];
+  const request = docObject(docObject(resolveDoc(operation.requestBody, spec).content)["application/json"]).schema;
+  const success = Object.entries(operation.responses).find(([status]) => /^2\d\d$/.test(status));
+  const response = success ? resolveDoc(success[1], spec) : undefined;
+  const result = docObject(docObject(response?.content)["application/json"]).schema;
+  return { parameters, request, status: success?.[0], result };
+}
+// Every property name reachable from a schema, through references, arrays and variants, however deep the tables render.
+function propertyNames(value: unknown, spec: OpenApiDocument, names: Set<string>, seen = new Set<string>()): Set<string> {
+  if (Array.isArray(value)) { for (const item of value) propertyNames(item, spec, names, seen); return names; }
+  const node = docObject(value);
+  if (typeof node.$ref === "string" && !seen.has(node.$ref)) { seen.add(node.$ref); propertyNames(resolveDoc({ $ref: node.$ref }, spec), spec, names, seen); }
+  for (const name of Object.keys(docObject(node.properties))) names.add(name);
+  for (const child of Object.values(node)) if (child && typeof child === "object") propertyNames(child, spec, names, seen);
+  return names;
+}
+/** Each endpoint's parameter and field names, which the /api filter fetches the first time it is used. */
+export function apiSearchTerms(spec: OpenApiDocument): Record<string, string> {
+  return Object.fromEntries(operationRows(spec).map(({ operation }) => {
+    const { parameters, request, result } = operationSchemas(operation, spec);
+    const names = new Set(parameters.map(parameter => String(parameter.name)));
+    return [operation.operationId, [...propertyNames([parameters, request, result], spec, names)].join(" ")];
+  }));
+}
+function endpointFields(operation: OpenApiOperation, spec: OpenApiDocument): string {
+  const { parameters, request, status, result } = operationSchemas(operation, spec);
   const params = parameters.length ? `<h4>Parameters</h4><table class="schema-fields"><thead><tr><th>Name</th><th>Location</th><th>Details</th></tr></thead><tbody>${parameters.map(parameter => {
     const schema = resolveDoc(parameter.schema ?? docObject(docObject(parameter.content)["application/json"]).schema, spec);
     return `<tr><th scope="row"><code>${escape(parameter.name)}</code></th><td>${escape(parameter.in)}${parameter.required ? " / required" : " / optional"}</td><td>${renderProse(parameter.description ?? schema.description ?? schema.type ?? "JSON")}${schema.enum ? `<p><code>${escape(JSON.stringify(schema.enum))}</code></p>` : ""}</td></tr>`;
   }).join("")}</tbody></table>` : "";
-  const request = docObject(docObject(docObject(operation.requestBody).content)["application/json"]).schema;
-  const success = Object.entries(operation.responses).find(([status]) => /^2\d\d$/.test(status));
-  const response = success ? resolveDoc(success[1], spec) : undefined;
-  const result = docObject(docObject(response?.content)["application/json"]).schema;
   const showSchema = (title: string, value: unknown) => value ? `<h4>${title}</h4>${schemaFields(value, spec)}<details><summary>JSON schema</summary><pre tabindex="0"><code>${escape(JSON.stringify(resolveDoc(value, spec), null, 2))}</code></pre></details>` : "";
-  return params + showSchema("Request body", request) + showSchema(`Response ${escape(success?.[0] ?? "")}`, result);
+  return params + showSchema("Request body", request) + showSchema(`Response ${escape(status ?? "")}`, result);
+}
+
+const operationRows = (spec: OpenApiDocument) => Object.entries(spec.paths).flatMap(([path, methods]) => Object.entries(methods).map(([method, operation]) => ({ path, method: method.toUpperCase(), operation })));
+/** The URL of the filter's term index; site.ts serves the current index under any terms.<hash>.json name. */
+export const apiTermsPath = (spec: OpenApiDocument) => `/api/${hashedAssetName("terms.json", JSON.stringify(apiSearchTerms(spec)))}`;
+export const apiReferencePath = (operationId: string) => `/api/reference/${encodeURIComponent(operationId)}`;
+
+/** Each endpoint's parameter and schema tables, as small pages /api loads when an endpoint is opened. */
+export function apiReferencePages(spec: OpenApiDocument, assets?: AssetNames): Map<string, string> {
+  const pages = new Map<string, string>();
+  for (const { path, method, operation } of operationRows(spec)) {
+    const fields = endpointFields(operation, spec);
+    if (fields) pages.set(operation.operationId, `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(method)} ${escape(path)} | Juicebox Center</title>${FAVICON_LINK}<link rel="stylesheet" href="${assetHref("", "api.css", assets)}"></head>
+<body><main id="main" class="endpoint"><p><a href="/api#reference">Endpoint reference</a></p><h1><span class="verb">${escape(method)}</span> ${escape(path)}</h1><div class="endpoint-fields">${fields}</div></main></body></html>`);
+  }
+  return pages;
 }
 
 /** Server-rendered documentation with optional search and copy controls. Descriptions are escaped and never executed. */
-export function apiDocsPage(spec: OpenApiDocument): string {
-  const rows = Object.entries(spec.paths).flatMap(([path, methods]) => Object.entries(methods).map(([method, operation]) => ({ path, method: method.toUpperCase(), operation })));
+export function apiDocsPage(spec: OpenApiDocument, assets?: AssetNames): string {
+  const rows = operationRows(spec);
+  // Named by content, like the assets, so a page never filters with an index cached from another deploy.
+  const terms = escape(apiTermsPath(spec));
   const groups = spec.tags.map((tag) => {
     const entries = rows.filter((row) => row.operation.tags.includes(tag.name));
-    return `<details class="group" id="${escape(tag.name.toLowerCase())}"><summary>${escape(tag.name)} <span class="muted">(${entries.length})</span></summary><p class="muted">${renderProse(tag.description)}</p>${entries.map(({ path, method, operation }) =>
-      `<details class="endpoint"><summary><span class="verb">${escape(method)}</span><span class="route">${escape(path)}</span> <span class="auth">${escape(authLabel(operation))}</span></summary><p>${renderProse(operation.summary)}</p>${operation.description ? `<p class="muted">${renderProse(operation.description)}</p>` : ""}${endpointFields(operation, spec)}<p><code>operationId: ${escape(operation.operationId)}</code></p></details>`).join("")}</details>`;
+    return `<details class="group" id="${escape(tag.name.toLowerCase())}"><summary>${escape(tag.name)} <span class="muted">(${entries.length})</span></summary><p class="muted">${renderProse(tag.description)}</p>${entries.map(({ path, method, operation }) => {
+      const fields = endpointFields(operation, spec);
+      return `<details class="endpoint" data-operation="${escape(operation.operationId)}"><summary><span class="verb">${escape(method)}</span><span class="route">${escape(path)}</span> <span class="auth">${escape(authLabel(operation))}</span></summary><p>${renderProse(operation.summary)}</p>${operation.description ? `<p class="muted">${renderProse(operation.description)}</p>` : ""}${fields ? `<div class="endpoint-fields"><p><a href="${escape(apiReferencePath(operation.operationId))}">Parameters and schemas</a></p></div>` : ""}<p><code>operationId: ${escape(operation.operationId)}</code></p></details>`;
+    }).join("")}</details>`;
   }).join("");
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Juicebox V6 API: read projects, prepare transactions, and check their results."><title>Developer API | Juicebox Center</title>${FAVICON_LINK}<script type="module" src="/assets/docs.js"></script><link rel="stylesheet" href="/assets/api.css"></head>
-<body><a class="skip" href="#main">Skip to content</a><main id="main"><header><nav aria-label="Primary"><a href="/">${BRAND_ICON} Juicebox Center</a><a href="/accounts">Accounts and bots</a><a href="/#agents">Assistant tools</a></nav><h1>Build with Juicebox.</h1><p>Read projects, prepare transactions, and follow results across chains. Start with a public request or connect your app in a few steps.</p><nav aria-label="API resources"><a href="/api/docs/user-journeys">Choose your journey</a><a href="/api/docs/project-intents">Project intents</a><a href="/api/v1/openapi.json">OpenAPI 3.1.2</a><a href="/api/v1/capabilities">Live capabilities</a><a href="/api/docs/api">Full guide</a><a href="/api/docs/ai-guide">Agent guide</a><a href="#glossary">Glossary</a></nav></header>
-<section aria-label="Choose a starting point" class="start"><a href="#read"><strong>I need data →</strong><span>Read current values or search project history.</span></a><a href="#write"><strong>I need a transaction →</strong><span>Prepare, review, sign, then check the result.</span></a><a href="#reference"><strong>I am building an integration →</strong><span>Find request formats and supported actions.</span></a></section>
-<section id="start"><h2>Your first request</h2><p>Explore supported chains and execution options. No account required.</p><div class="code-example"><button type="button" class="copy-code" hidden>Copy</button><pre><code>curl https://juicebox.center/api/v1/capabilities</code></pre></div><p>For protected requests, <a href="/accounts">create an API connection</a>, download its file, and install the client:</p><div class="code-example"><button type="button" class="copy-code" hidden>Copy</button><pre><code>npm install https://juicebox.center/api/client/juicebox-center-client-0.1.0.tgz
-chmod 600 juicebox-connection.json
-npx center account --connection juicebox-connection.json</code></pre></div><p>The client handles authentication. Your wallet separately approves spending.</p><p><a href="/api/docs/quickstart">Complete quickstart →</a> / <a href="/api/docs/client">Client workflows</a></p></section>
-<section id="read"><h2>Choose a data source</h2><ul><li><strong>Read the blockchain:</strong> find the deployed contract and its <a href="#glossary-abi">interface (ABI)</a>, then call a read-only method. Results identify the verified block they describe.</li><li><strong>Search history:</strong> Bendystraw collects blockchain records into a searchable <a href="#glossary-indexer">index</a>. Choose real funds (<code>mainnet</code>) or test funds (<code>testnet</code>), filter to V6, and use the returned cursor to get the next page. Pages may reflect different blocks.</li><li><strong>Use a named operation:</strong> choose a project or developer task from the operations catalog and follow its required input format, called a schema.</li></ul><p>Project routes require <code>source=onchain</code> or <code>source=bendystraw</code>. Keep amounts and large integers as decimal strings. If a value could not be read, report it as unknown.</p><ul class="links"><li><a href="/api/v1/catalog/contracts">Contract catalog</a></li><li><a href="/api/v1/catalog/indexer">Indexer catalog</a></li><li><a href="/api/docs/contracts">Contract guide</a></li><li><a href="/api/docs/indexer">Indexer guide</a></li></ul></section>
-<section id="write"><h2>Prepare → review → sign → check</h2><ol><li>Create a saved set of proposed transactions: a <a href="#glossary-plan">plan</a>. Use a named preparation or <code>contract_calls</code>. Sign the API request and include an <a href="#glossary-idempotency"><code>Idempotency-Key</code></a> so a retry can find the same result.</li><li>Review the exact chain, recipient, encoded instructions (<a href="#glossary-calldata">calldata</a>), native token amount, required earlier steps, block evidence, plan commitment and expiry. Test each ready step with a simulation.</li><li>Have the plan wallet sign the exact transaction. Submit those signed bytes with a fresh owner-signed API request, or a bot request carrying the owner’s exact approval.</li><li>Retrieve the plan with <code>refresh=true</code> to check what happened. Continue only when required earlier steps are confirmed. Check an uncertain submission by its existing transaction hash before retrying.</li></ol><p class="note">API access does not let a bot spend the owner's funds. Check capabilities for supported ways to send transactions and pay network costs. Steps on different chains can succeed or fail separately; confirmation on the sending chain does not prove funds arrived on the receiving chain.</p><p><a href="/api/docs/transactions">Plans, retries, confirmations and partial journeys</a> / <a href="/api/docs/sessions">Session lifecycle and quotas</a></p><p>A project can also be created without a transaction: publish a signed, frozen set of per-chain launch calls, then let Center's sponsor execute them on the supported rollups. See <a href="/api/docs/project-intents">project intents</a>.</p></section>
-<section id="prepaid"><h2>Prepay for transactions across chains</h2><p>Prepare calls on supported chains and pay their network costs together. Center returns the exact calls for your wallet to approve, submits them, and prepares one funding transaction from the verified quote. Review and sign the funding transaction, then follow progress through Center.</p><p>Check whether funding already arrived before paying again. Verify each call on its destination chain; a quote or provider status alone does not prove payment or success. See the <a href="/api/docs/api">full guide</a> and <a href="/api/docs/ai-guide">agent workflow</a>.</p></section>
-<section id="wallets"><h2>Use one wallet address across networks</h2><p>On <a href="/accounts">Accounts</a>, choose the networks for a separate transaction wallet. Review the shared setup and approve creation on each network. Then add prepared transactions to one review list and follow each network's result. Balances and permissions remain separate on each network. Your signed-in wallet pays the creation fees; supported later transactions can use sponsored network fees.</p><p>For unattended payments, approve a bot's allowed action, recipient, spending limits and expiry once on each network. After activation confirms, the bot can sign and send within those permissions without further owner prompts. Check <code>sessions.configuredChainIds</code> for networks where activation is available. Changes to the limits and transactions outside them need owner approval.</p><p><a href="/api/docs/smart-accounts">Wallet setup guide</a> / <a href="/api/docs/client#run-payments-without-another-owner-prompt">Run an unattended payment</a> / <a href="/api/v1/capabilities">Current capabilities</a></p></section>
-<section id="reference"><h2>Endpoint reference</h2><p class="muted">Expand a group, then an endpoint. The OpenAPI document contains exact parameters and schemas; the contract method catalog supplies ABI-specific argument and output schemas.</p><label for="endpoint-filter">Find an endpoint</label><input id="endpoint-filter" type="search" placeholder="Search paths, operations, or permissions"><p id="endpoint-count" role="status" aria-live="polite"></p><div class="reference">${groups}</div></section>
-<section id="errors"><h2>Errors and retries</h2><p>Errors use <code>application/problem+json</code> with <code>code</code>, <code>status</code>, <code>requestId</code> and <code>retryable</code>. Honor <code>Retry-After</code>. To retry the same request, keep its exact bytes and idempotency key. Use a new one-time request identifier (<a href="#glossary-nonce">nonce</a>) and API signature.</p><p>Retrying a plan step does not authorize changes to its instructions, network costs, or transaction nonce. Look up the stored transaction hash and check its state first.</p></section>
-<section id="glossary"><h2>Glossary</h2><p>Look up a term here, then return to the step you were following.</p><dl>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Juicebox V6 API: read projects, prepare transactions, and check their results."><title>Developer API | Juicebox Center</title>${FAVICON_LINK}<script type="module" src="${assetHref("", "docs.js", assets)}"></script><link rel="stylesheet" href="${assetHref("", "api.css", assets)}"></head>
+<body><a class="skip" href="#main">Skip to content</a><main id="main"><header><nav aria-label="Primary"><a href="/">${BRAND_ICON} Juicebox Center</a><a href="https://signa.center">Signa accounts</a><a href="/#agents">Assistant tools</a></nav><h1>Build with Juicebox.</h1><p>Read projects and prepare unsigned transactions. No account or key. Signa handles signing and execution.</p><nav aria-label="API resources"><a href="/api/docs/user-journeys">Choose a journey</a><a href="/api/docs/api">API guide</a><a href="/api/docs/ai-guide">Agent guide</a><a href="/api/v1/openapi.json">OpenAPI</a><a href="#glossary">Glossary</a></nav></header>
+<section aria-label="Choose a starting point" class="start"><a href="#read"><strong>Read data</strong><span>Current values or project history.</span></a><a href="#write"><strong>Prepare a transaction</strong><span>Draft, review, sign, check the result.</span></a><a href="#reference"><strong>Endpoint reference</strong><span>Every route, parameter and schema.</span></a></section>
+<section id="start"><h2>Your first request</h2><p>List supported chains and sources.</p><div class="code-example"><button type="button" class="copy-code" hidden>Copy</button><pre><code>curl https://juicebox.center/api/v1/capabilities</code></pre></div><p><a href="/api/docs/quickstart">Quickstart</a></p></section>
+<section id="read"><h2>Choose a data source</h2><ul><li><strong>Read the blockchain:</strong> call a read-only method on a cataloged contract, using its <a href="#glossary-abi">ABI</a>. Results name the block they describe.</li><li><strong>Search history:</strong> query Bendystraw's <a href="#glossary-indexer">index</a>. Choose <code>mainnet</code> or <code>testnet</code> and page with the returned cursor. Pages can reflect different blocks.</li><li><strong>Use a named operation:</strong> pick one from the operations catalog and send its <a href="#glossary-schema">schema</a>.</li></ul><p>Project routes require <code>source=onchain</code> or <code>source=bendystraw</code>. Keep amounts and large integers as decimal strings. If a value could not be read, report it as unknown.</p><ul class="links"><li><a href="/api/v1/catalog/contracts">Contract catalog</a></li><li><a href="/api/v1/catalog/indexer">Indexer catalog</a></li><li><a href="/api/docs/contracts">Contract guide</a></li><li><a href="/api/docs/indexer">Indexer guide</a></li></ul></section>
+<section id="write"><h2>Prepare, review, execute</h2><ol><li>Request an unsigned draft using a named operation or <code>contract_calls</code>. Center returns the exact calls and the blocks they were read at.</li><li>Review the sender, chain, destination, calldata, native value and required earlier steps. Preparation is an observation, never permission to spend.</li><li>Pass the draft to Signa or your external wallet. It validates the calls, gets approval, submits and reconciles the result.</li></ol><p><a href="/api/docs/transactions">Transaction preparation</a> / <a href="https://api.signa.center/api">Signa execution API</a></p><p>Publishing and deploying a project uses <a href="/api/docs/project-intents">project intents</a>.</p></section>
+<section id="reference"><h2>Endpoint reference</h2><p class="muted">Expand a group, then an endpoint. The OpenAPI document contains exact parameters and schemas; the contract method catalog supplies ABI-specific argument and output schemas.</p><label for="endpoint-filter">Find an endpoint</label><input id="endpoint-filter" type="search" placeholder="Search paths, operations, or fields" data-terms="${terms}"><p id="endpoint-count" role="status" aria-live="polite"></p><div class="reference">${groups}</div></section>
+<section id="errors"><h2>Errors and retries</h2><p>Errors use <code>application/problem+json</code> with <code>code</code>, <code>status</code>, <code>requestId</code> and <code>retryable</code>. Honor <code>Retry-After</code>. Reads and preparation do not submit transactions; retrying can observe newer chain state. Preserve the exact reviewed draft when handing it to a wallet.</p></section>
+<section id="glossary"><h2>Glossary</h2><dl>
 <dt id="glossary-project">Project</dt><dd>A set of Juicebox rules, funds, and tokens. Identify it by both its chain ID and project ID.</dd>
-<dt id="glossary-token">Project token / cash out</dt><dd>A project token records participation under a project’s rules. Cashing out gives up tokens permanently in exchange for project funds when those rules allow it. Tokens do not automatically give company ownership or a guaranteed return.</dd>
+<dt id="glossary-token">Project token / cash out</dt><dd>A project token is issued to payers under a project’s rules. Cashing out burns tokens for a share of the project’s balance when the rules allow it.</dd>
 <dt id="glossary-revnet">Revnet</dt><dd>A Juicebox project with token rules scheduled at launch. Operators retain limited powers; see <a href="https://revnet.money/learn">the revnet guide</a>.</dd>
 <dt id="glossary-contract">Smart contract</dt><dd>Code stored on a blockchain that runs when called. The code and its current settings determine what a call can do.</dd>
 <dt id="glossary-ruleset">Ruleset</dt><dd>A project's rules for a period of time, including how payments create tokens and what can be paid out.</dd>
@@ -100,7 +140,7 @@ npx center account --connection juicebox-connection.json</code></pre></div><p>Th
 <dt id="glossary-network">Mainnet / testnet</dt><dd>A network for real funds / a network for testing with test funds. A chain ID identifies the network.</dd>
 <dt id="glossary-canonical">Canonical block</dt><dd>A block checked against the chain's current accepted history. A recent block can still be replaced by a chain reorganization.</dd>
 <dt id="glossary-api">API / REST</dt><dd>An API lets programs request data or actions from another program. Center's REST API uses HTTP requests to named URLs.</dd>
-<dt id="glossary-schema">Schema / audience</dt><dd>A schema defines a request or response’s exact fields and types. The authentication audience identifies the service a signature is intended for.</dd>
+<dt id="glossary-schema">Schema</dt><dd>A schema defines a request or response’s exact fields and types. </dd>
 <dt id="glossary-rpc">RPC</dt><dd>A format for asking a remote computer to run a method. Ethereum JSON-RPC is used for blockchain reads and simulations here.</dd>
 <dt id="glossary-mcp">MCP</dt><dd>Model Context Protocol: a shared format for connecting AI apps to tools and data.</dd>
 <dt id="glossary-sdk">SDK</dt><dd>A software development kit: reusable code for building an app.</dd>
@@ -108,20 +148,12 @@ npx center account --connection juicebox-connection.json</code></pre></div><p>Th
 <dt id="glossary-calldata">Calldata</dt><dd>The encoded instructions sent to a contract: which method to run and its arguments.</dd>
 <dt id="glossary-indexer">Indexer / cursor</dt><dd>An indexer collects blockchain records so they can be searched. A cursor marks where the next page starts. Indexed data can lag behind the chain.</dd>
 <dt id="glossary-metadata">Metadata / URI</dt><dd>Project details such as a name, description, and image. A URI identifies their location, such as an HTTPS or IPFS address.</dd>
-<dt id="glossary-ipfs">IPFS / CID / pinning</dt><dd>IPFS is a shared file network. A CID identifies content; pinning keeps a copy available. A CID does not promise someone will keep hosting the file.</dd>
-<dt id="glossary-grant">Bot grant / scope</dt><dd>A grant gives one bot time-limited API access. Scopes choose what it can do: read, plan, or relay. These are not wallet spending permissions.</dd>
-<dt id="glossary-authority">Authority chain / principal</dt><dd>The authority chain is part of a Center account's identity. A principal is the owner or bot making an API request.</dd>
-<dt id="glossary-plan">Plan / commitment</dt><dd>A plan saves proposed transactions and their required earlier steps. Its commitment is a hash that binds the exact plan being reviewed.</dd>
-<dt id="glossary-idempotency">Idempotency key</dt><dd>An identifier that lets the service recognize a repeated request. Reuse it with the same bytes when retrying an operation that supports it.</dd>
-<dt id="glossary-nonce">Nonce</dt><dd>A value that prevents reuse of a signed request. Each API attempt needs a fresh random nonce. A wallet transaction nonce instead orders that wallet's transactions.</dd>
-<dt id="glossary-smart-wallet">Smart wallet / Safe / EOA</dt><dd>A smart wallet uses a contract to check approvals. Safe is one supported kind. An EOA is an account controlled directly by a private key.</dd>
-<dt id="glossary-binding">Wallet binding</dt><dd>A verified link between a Center account and a smart wallet. Linking them does not grant a bot permission to spend.</dd>
-<dt id="glossary-relay">Relay / bundler</dt><dd>A relay sends already signed transactions. A bundler submits smart-wallet UserOperations to the chain.</dd>
-<dt id="glossary-operation">UserOperation / SafeOp</dt><dd>A UserOperation packages a smart-wallet action for submission. SafeOp is the exact approval document its Safe owners sign.</dd>
-<dt id="glossary-session">Session / guard</dt><dd>A session is time-limited permission to repeat specified actions. A guard is a contract that enforces its limits. API access alone does not create a session.</dd>
-<dt id="glossary-paymaster">Gas / wei / paymaster</dt><dd>Gas measures the work a transaction uses. Wei is the smallest ETH unit: 10¹⁸ wei equals 1 ETH. A paymaster sponsors supported network costs.</dd>
+<dt id="glossary-ipfs">IPFS / CID / pinning</dt><dd>IPFS is a shared file network. A CID identifies content; pinning keeps a copy available. Unpinned content can disappear.</dd>
+<dt id="glossary-plan">Unsigned draft</dt><dd>A draft describes proposed transactions, required earlier steps and observed block evidence. Center does not save it, and it approves nothing.</dd>
+<dt id="glossary-smart-wallet">Safe / EOA</dt><dd>A Safe is a wallet contract that checks its owners’ approvals. An EOA is an account controlled directly by a private key.</dd>
+<dt id="glossary-gas">Gas / wei</dt><dd>Gas measures the work a transaction uses. Wei is the smallest ETH unit: 10¹⁸ wei equals 1 ETH.</dd>
 <dt id="glossary-receipt">Receipt</dt><dd>A blockchain record showing that a transaction was included and whether it succeeded or reverted. Check its events and resulting balances for the intended outcome.</dd>
 <dt id="glossary-reconcile">Reconcile</dt><dd>Look up an existing submission and compare it with chain evidence to find out what happened before trying again.</dd>
 </dl></section>
-<footer><nav aria-label="More resources"><a href="/api/v1/openapi.json">Machine-readable API</a><a href="/api/docs/ai-guide">AI agent integration</a><a href="https://github.com/mejango/jbcenter">Source</a><a href="https://github.com/Bananapus/version-6">V6 repositories</a></nav></footer></main><p id="copy-status" role="status" aria-live="polite" class="sr-only"></p></body></html>`;
+<footer><nav aria-label="More resources"><a href="/api/v1/openapi.json">Machine-readable API</a><a href="/api/docs/ai-guide">Agent guide</a><a href="https://github.com/mejango/jbcenter">Source</a><a href="https://github.com/Bananapus/version-6">V6 repositories</a></nav></footer></main><p id="copy-status" role="status" aria-live="polite" class="sr-only"></p></body></html>`;
 }

@@ -1,13 +1,25 @@
 import { z } from 'zod';
-import { zeroAddress } from 'viem';
+import { zeroAddress, zeroHash } from 'viem';
 import { NATIVE_TOKEN } from '@bananapus/nana-sdk-core';
 import type { JBRulesetConfig, JBTerminalConfig } from '@bananapus/nana-sdk-core/v6';
-import { addressSchema, chainIdSchema, projectSchema, uintSchema } from './schemas.js';
+import {
+  addressSchema,
+  chainIdSchema,
+  hashSchema,
+  projectSchema,
+  smallUintSchema,
+  uintSchema,
+} from './schemas.js';
 import { DomainError } from './errors.js';
+import { UNITS } from './units.js';
 
-/** Wire integers remain decimal strings; only these converters construct ABI integers. */
-const uint = (bits: number, max = (1n << BigInt(bits)) - 1n) =>
-  uintSchema.pipe(
+/**
+ * Wire integers remain decimal strings; only these converters construct ABI integers.
+ * Fields bounded at or below 2^48 - 1 (percents, durations, timestamps, chain IDs, small counts) also take a
+ * safe-integer JSON number; wider ones (amounts, weights, prices, IDs) take strings only.
+ */
+export const uint = (bits: number, max = (1n << BigInt(bits)) - 1n) =>
+  (max < 1n << 48n ? smallUintSchema : uintSchema).pipe(
     z.string().refine((value) => BigInt(value) <= max, {
       message: `Must fit uint${bits} and be at most ${max}.`,
       abort: true,
@@ -23,9 +35,9 @@ const maxEntries = 32;
 
 export const rulesetMetadataSchema = z
   .object({
-    reservedPercent: rate,
-    cashOutTaxRate: rate,
-    baseCurrency: uint(32),
+    reservedPercent: rate.describe(UNITS.reservedPercent),
+    cashOutTaxRate: rate.describe(UNITS.cashOutTaxRate),
+    baseCurrency: uint(32).describe(UNITS.baseCurrency),
     pausePay: z.boolean(),
     pauseCreditTransfers: z.boolean(),
     allowOwnerMinting: z.boolean(),
@@ -37,7 +49,7 @@ export const rulesetMetadataSchema = z
     allowAddPriceFeed: z.boolean(),
     ownerMustSendPayouts: z.boolean(),
     holdFees: z.boolean(),
-    scopeCashOutsToLocalBalances: z.boolean(),
+    scopeCashOutsToLocalBalances: z.boolean().describe(UNITS.scopeCashOutsToLocalBalances),
     useDataHookForPay: z.boolean(),
     useDataHookForCashOut: z.boolean(),
     dataHook: addressSchema,
@@ -60,7 +72,9 @@ export const rulesetMetadataSchema = z
 
 export const splitSchema = z
   .object({
-    percent: percent.refine((value) => BigInt(value) > 0n, 'Split percent must be positive.'),
+    percent: percent
+      .refine((value) => BigInt(value) > 0n, 'Split percent must be positive.')
+      .describe(UNITS.splitPercent),
     projectId: uint(64),
     beneficiary: addressSchema,
     preferAddToBalance: z.boolean(),
@@ -84,7 +98,7 @@ export const splitSchema = z
 
 export const splitGroupSchema = z
   .object({
-    groupId: uintSchema,
+    groupId: uintSchema.describe(UNITS.groupId),
     splits: z.array(splitSchema).max(maxEntries),
   })
   .strict()
@@ -98,7 +112,9 @@ export const splitGroupSchema = z
     }
   });
 
-export const currencyAmountSchema = z.object({ amount: uint(224), currency: uint(32) }).strict();
+export const currencyAmountSchema = z
+  .object({ amount: uint(224), currency: uint(32).describe(UNITS.currency) })
+  .strict();
 const currencyAmountsSchema = z
   .array(currencyAmountSchema)
   .max(maxEntries)
@@ -118,7 +134,7 @@ const currencyAmountsSchema = z
 export const fundAccessLimitGroupSchema = z
   .object({
     terminal: nonzeroAddress,
-    token: nonzeroAddress,
+    token: nonzeroAddress.describe(UNITS.token),
     payoutLimits: currencyAmountsSchema,
     surplusAllowances: currencyAmountsSchema,
   })
@@ -139,10 +155,8 @@ export const rulesetConfigSchema = z
       'Unix seconds. A lower bound, not a promised start; 0 asks the contract to resolve timing.',
     ),
     duration: uint(32).describe('Seconds per cycle. Zero has no automatic cycles.'),
-    weight: uint(112).describe(
-      '18-decimal issuance weight. 0 means zero issuance; 1 inherits decayed weight when a prior ruleset exists.',
-    ),
-    weightCutPercent: percent,
+    weight: uint(112).describe(UNITS.weight),
+    weightCutPercent: percent.describe(UNITS.weightCutPercent),
     approvalHook: addressSchema.describe('Gates the next ruleset, not this ruleset.'),
     metadata: rulesetMetadataSchema,
     splitGroups: z.array(splitGroupSchema).max(maxEntries),
@@ -174,13 +188,12 @@ export const rulesetConfigSchema = z
 export const rulesetConfigurationsSchema = z.array(rulesetConfigSchema).min(1).max(16);
 export const accountingContextSchema = z
   .object({
-    token: nonzeroAddress,
+    token: nonzeroAddress.describe(UNITS.token),
     // JBTerminalStore enforces the narrower range in addition to the uint8 ABI width.
-    decimals: uint(8, 36n),
-    currency: uint(32).refine(
-      (value) => BigInt(value) > 0n,
-      'Accounting currency must be nonzero.',
-    ),
+    decimals: uint(8, 36n).describe(UNITS.decimals),
+    currency: uint(32)
+      .refine((value) => BigInt(value) > 0n, 'Accounting currency must be nonzero.')
+      .describe(UNITS.accountingCurrency),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -231,6 +244,38 @@ export const previewRulesetChangeSchema = z
 export const prepareRulesetChangeSchema = previewRulesetChangeSchema.extend({
   memo: z.string().max(4096).optional(),
 });
+/** Launch fund access limits must name a terminal/token context the launch also accepts. */
+export function requireLimitsOnAcceptedContexts(
+  value: {
+    rulesetConfigurations: readonly {
+      fundAccessLimitGroups: readonly { terminal: string; token: string }[];
+    }[];
+    terminalConfigurations: readonly {
+      terminal: string;
+      accountingContextsToAccept: readonly { token: string }[];
+    }[];
+  },
+  ctx: z.RefinementCtx,
+) {
+  const accepted = new Set(
+    value.terminalConfigurations.flatMap((terminal) =>
+      terminal.accountingContextsToAccept.map((context) =>
+        `${terminal.terminal}:${context.token}`.toLowerCase(),
+      ),
+    ),
+  );
+  value.rulesetConfigurations.forEach((config, i) =>
+    config.fundAccessLimitGroups.forEach((group, j) => {
+      if (!accepted.has(`${group.terminal}:${group.token}`.toLowerCase()))
+        ctx.addIssue({
+          code: 'custom',
+          path: ['rulesetConfigurations', i, 'fundAccessLimitGroups', j],
+          message:
+            'A launch fund access limit must refer to an explicitly configured terminal/token context.',
+        });
+    }),
+  );
+}
 export const prepareLaunchSchema = z
   .object({
     chainId: chainIdSchema,
@@ -250,27 +295,33 @@ export const prepareLaunchSchema = z
     memo: z.string().max(4096).optional(),
   })
   .strict()
-  .superRefine((value, ctx) => {
-    const accepted = new Set(
-      value.terminalConfigurations.flatMap((terminal) =>
-        terminal.accountingContextsToAccept.map((context) =>
-          `${terminal.terminal}:${context.token}`.toLowerCase(),
-        ),
+  .superRefine(requireLimitsOnAcceptedContexts);
+
+export const prepareDeployErc20Schema = z
+  .object({
+    project: projectSchema,
+    account: nonzeroAddress.describe('The address that will sign.'),
+    name: z.string().min(1).max(256).describe('ERC-20 name, such as "Lattice".'),
+    symbol: z.string().min(1).max(64).describe('ERC-20 symbol (ticker), such as "LATT".'),
+    salt: hashSchema
+      .default(zeroHash)
+      .describe(
+        'Zero for a one-off address. A nonzero salt gives a deterministic address from this salt and the signer; use the same salt and signer on every chain to get the same token address.',
       ),
-    );
-    value.rulesetConfigurations.forEach((config, i) =>
-      config.fundAccessLimitGroups.forEach((group, j) => {
-        if (!accepted.has(`${group.terminal}:${group.token}`.toLowerCase())) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['rulesetConfigurations', i, 'fundAccessLimitGroups', j],
-            message:
-              'A launch fund access limit must refer to an explicitly configured terminal/token context.',
-          });
-        }
-      }),
-    );
-  });
+  })
+  .strict();
+export const prepareSetProjectUriSchema = z
+  .object({
+    project: projectSchema,
+    account: nonzeroAddress.describe('The address that will sign.'),
+    uri: z
+      .string()
+      .max(4096)
+      .describe(
+        'Metadata URI the user already pinned, as ipfs://<cid> (jb_pin_project_metadata returns one). Not fetched.',
+      ),
+  })
+  .strict();
 
 export type RulesetConfigInput = z.output<typeof rulesetConfigSchema>;
 export type PreviewRulesetChangeInput = z.output<typeof previewRulesetChangeSchema>;
@@ -313,6 +364,73 @@ export function toRulesetConfig(value: RulesetConfigInput): JBRulesetConfig {
     })),
   };
 }
+type Int = number | bigint;
+/**
+ * A stored ruleset as one rulesetConfigurations entry, the inverse of toRulesetConfig, so an agent can copy it,
+ * edit one field and preview. mustStartAtOrAfter is 0: the queue picks the start. Only non-empty split groups and
+ * terminal/token pairs with limits are listed, exactly as stored.
+ */
+export function toRulesetInput(
+  ruleset: { duration: Int; weight: Int; weightCutPercent: Int; approvalHook: string },
+  metadata: Record<keyof RulesetConfigInput['metadata'], Int | boolean | string>,
+  splitGroups: readonly {
+    groupId: string;
+    splits: readonly {
+      percent: Int;
+      projectId: Int;
+      beneficiary: string;
+      preferAddToBalance: boolean;
+      lockedUntil: Int;
+      hook: string;
+    }[];
+  }[],
+  fundAccessLimitGroups: readonly {
+    terminal: string;
+    token: string;
+    payoutLimits: readonly { amount: Int; currency: Int }[];
+    surplusAllowances: readonly { amount: Int; currency: Int }[];
+  }[],
+): z.input<typeof rulesetConfigSchema> {
+  const amounts = (values: readonly { amount: Int; currency: Int }[]) =>
+    values.map((value) => ({ amount: String(value.amount), currency: String(value.currency) }));
+  return {
+    mustStartAtOrAfter: '0',
+    duration: String(ruleset.duration),
+    weight: String(ruleset.weight),
+    weightCutPercent: String(ruleset.weightCutPercent),
+    approvalHook: ruleset.approvalHook,
+    metadata: Object.fromEntries(
+      Object.keys(rulesetMetadataSchema.shape).map((key) => {
+        const value = metadata[key as keyof typeof metadata];
+        return [
+          key,
+          typeof value === 'boolean' || typeof value === 'string' ? value : String(value),
+        ];
+      }),
+    ) as z.input<typeof rulesetMetadataSchema>,
+    splitGroups: splitGroups
+      .filter((group) => group.splits.length > 0)
+      .map((group) => ({
+        groupId: group.groupId,
+        splits: group.splits.map((split) => ({
+          percent: String(split.percent),
+          projectId: String(split.projectId),
+          beneficiary: split.beneficiary,
+          preferAddToBalance: split.preferAddToBalance,
+          lockedUntil: String(split.lockedUntil),
+          hook: split.hook,
+        })),
+      })),
+    fundAccessLimitGroups: fundAccessLimitGroups
+      .filter((group) => group.payoutLimits.length + group.surplusAllowances.length > 0)
+      .map((group) => ({
+        terminal: group.terminal,
+        token: group.token,
+        payoutLimits: amounts(group.payoutLimits),
+        surplusAllowances: amounts(group.surplusAllowances),
+      })),
+  };
+}
 export function toTerminalConfig(value: z.output<typeof terminalConfigSchema>): JBTerminalConfig {
   return {
     terminal: value.terminal,
@@ -323,86 +441,6 @@ export function toTerminalConfig(value: z.output<typeof terminalConfigSchema>): 
     })),
   };
 }
-
-export const modelEconomicsSchema = z
-  .object({
-    rulesetConfiguration: rulesetConfigSchema,
-    rulesetRole: z
-      .enum(['initial', 'successor'])
-      .describe(
-        'An initial ruleset has no predecessor; successor weight=1 is an inheritance sentinel.',
-      ),
-    inheritedWeight: uint(112)
-      .optional()
-      .describe(
-        'Explicit hypothetical already resolved starting weight, required for successor weight=1.',
-      ),
-    completedCycles: z.number().int().min(0).max(10_000),
-    scenarios: z
-      .array(
-        z
-          .object({
-            label: z.string().min(1).max(160),
-            contributionInBaseCurrency18: uintSchema.describe(
-              'Hypothetical contribution denominated in the ruleset base currency, with 18 decimals; no price-feed conversion is assumed.',
-            ),
-            cashOut: z
-              .object({
-                surplusAtomic: uintSchema,
-                cashOutCount: uintSchema,
-                totalSupply: uintSchema,
-              })
-              .strict()
-              .superRefine((value, ctx) => {
-                if (BigInt(value.cashOutCount) > BigInt(value.totalSupply))
-                  ctx.addIssue({
-                    code: 'custom',
-                    path: ['cashOutCount'],
-                    message: 'Cash-out count must not exceed the hypothetical total supply.',
-                  });
-              })
-              .optional()
-              .describe(
-                'Independent hypothetical pre-fee cash-out inputs; supply must include pending reserved tokens and is not automatically changed by contribution.',
-              ),
-          })
-          .strict(),
-      )
-      .min(1)
-      .max(50),
-  })
-  .strict()
-  .superRefine((value, ctx) => {
-    if (
-      value.rulesetConfiguration.weight === '1' &&
-      value.rulesetRole === 'successor' &&
-      value.inheritedWeight === undefined
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['inheritedWeight'],
-        message:
-          'A successor weight of 1 inherits a prior resolved weight; provide that hypothetical weight explicitly.',
-      });
-    }
-    if (
-      value.inheritedWeight !== undefined &&
-      !(value.rulesetConfiguration.weight === '1' && value.rulesetRole === 'successor')
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['inheritedWeight'],
-        message: 'Inherited weight applies only to successor configurations with weight=1.',
-      });
-    }
-    if (value.rulesetConfiguration.duration === '0' && value.completedCycles !== 0) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['completedCycles'],
-        message: 'Duration 0 has no automatic cycles. Model a successor separately.',
-      });
-    }
-  });
 
 /** Matches the floor-at-each-cycle core recurrence, rather than a floating-point power. */
 export function decayedWeight(
@@ -435,82 +473,9 @@ export function cashOutCurve(surplus: bigint, count: bigint, supply: bigint, tax
     tax < 0n ||
     tax > 10_000n
   )
-    throw new DomainError('INVALID_SCENARIO', 'Invalid cash-out curve inputs.');
+    throw new DomainError('INVALID_SCENARIO', 'Invalid cash out curve inputs.');
   if (count === 0n || tax === 10_000n) return 0n;
   if (count === supply) return surplus;
   const base = (surplus * count) / supply;
   return tax === 0n ? base : (base * (10_000n - tax + (tax * count) / supply)) / 10_000n;
-}
-
-export function modelEconomics(raw: z.input<typeof modelEconomicsSchema>) {
-  const value = modelEconomicsSchema.parse(raw);
-  const config = value.rulesetConfiguration;
-  if (config.metadata.useDataHookForPay || config.metadata.useDataHookForCashOut) {
-    throw new DomainError(
-      'CUSTOM_HOOK_MODEL_UNSUPPORTED',
-      'Enabled data hooks can override issuance or cash-outs; the core-only scenario model cannot represent their economics.',
-    );
-  }
-  const startingWeight =
-    config.weight === '1' && value.rulesetRole === 'successor'
-      ? BigInt(value.inheritedWeight!)
-      : BigInt(config.weight);
-  const weight = decayedWeight(
-    startingWeight,
-    BigInt(config.weightCutPercent),
-    value.completedCycles,
-  );
-  return {
-    kind: 'hypothetical-core-economic-scenarios' as const,
-    baseCurrency: config.metadata.baseCurrency,
-    effectiveWeight: weight.toString(),
-    completedCycles: value.completedCycles,
-    arithmetic:
-      'Exact integer core formulas with contract rounding, within the explicitly stated hypothetical inputs.',
-    scenarios: value.scenarios.map((scenario) => {
-      const total = (BigInt(scenario.contributionInBaseCurrency18) * weight) / 10n ** 18n;
-      if (total >= 1n << 256n)
-        throw new DomainError('SCENARIO_OVERFLOW', 'Hypothetical token issuance exceeds uint256.');
-      const beneficiary = (total * (10_000n - BigInt(config.metadata.reservedPercent))) / 10_000n;
-      return {
-        label: scenario.label,
-        contributionInBaseCurrency18: scenario.contributionInBaseCurrency18,
-        payAllowedByPauseFlag: !config.metadata.pausePay,
-        issuance: config.metadata.pausePay
-          ? null
-          : {
-              totalTokenCount: total.toString(),
-              beneficiaryTokenCount: beneficiary.toString(),
-              pendingReservedTokenCount: (total - beneficiary).toString(),
-              decimals: 18,
-            },
-        cashOut: scenario.cashOut
-          ? {
-              ...scenario.cashOut,
-              reclaimBeforeProtocolFeesAtomic: cashOutCurve(
-                BigInt(scenario.cashOut.surplusAtomic),
-                BigInt(scenario.cashOut.cashOutCount),
-                BigInt(scenario.cashOut.totalSupply),
-                BigInt(config.metadata.cashOutTaxRate),
-              ).toString(),
-            }
-          : null,
-      };
-    }),
-    payoutBudgets: config.fundAccessLimitGroups,
-    limitations: [
-      'This is a deterministic hypothetical calculation, not an RPC simulation, contribution quote, market forecast, or claim of spendable funds.',
-      'Contribution inputs are already denominated in base currency at 18 decimals. No token exchange rate, terminal routing, market purchase, fee, or hook result is assumed.',
-      'Cash-out inputs are independent of contribution inputs. Supply must include pending reserved tokens and relevant cross-chain supply; surplus is supplied explicitly and is not treasury balance.',
-      'Payout limits and surplus allowances are independent per chain, terminal, token, currency, and reset window. Empty fund-access groups mean zero payout limits and zero surplus allowances.',
-      'Split routing, fee exemptions, recipient hooks, liquidity availability, transaction gas, ruleset approvals, and timestamp selection require live transaction simulation.',
-      'Repeated decay matches core integer math; long-lived on-chain rulesets may require weight-cache maintenance before execution.',
-    ],
-    sources: [
-      'nana-core-v6/src/JBRulesets.sol:deriveWeightFrom',
-      'nana-core-v6/src/JBTerminalStore.sol:_computePayFrom',
-      'nana-core-v6/src/JBController.sol:_splitTokenCount',
-      'nana-core-v6/src/libraries/JBCashOuts.sol:cashOutFrom',
-    ],
-  };
 }

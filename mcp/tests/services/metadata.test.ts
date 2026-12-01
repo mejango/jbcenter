@@ -76,7 +76,7 @@ describe('V6 metadata review and public publication', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('publishes exactly reviewed bytes and reports queued redundancy without claiming on-chain changes', async () => {
+  it('publishes exactly reviewed bytes and reports queued redundancy without claiming onchain changes', async () => {
     const pinJson = successfulPin();
     const metadataService = service({ pinJson });
     const prepared = metadataService.prepare(input);
@@ -96,6 +96,11 @@ describe('V6 metadata review and public publication', () => {
         linkedContentFetched: false,
         onchainTransactionSubmitted: false,
       },
+    });
+    expect(result.launchInputs).toContainEqual({
+      tool: 'jb_prepare_set_project_uri',
+      field: 'uri',
+      value: `ipfs://${CID}`,
     });
   });
 

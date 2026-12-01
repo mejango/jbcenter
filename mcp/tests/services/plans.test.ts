@@ -1,12 +1,16 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  CallExecutionError,
+  RpcRequestError,
   encodeAbiParameters,
   encodeEventTopics,
+  encodeErrorResult,
   encodeFunctionData,
   erc20Abi,
   getAddress,
   parseAbiItem,
+  parseAbiParameters,
   zeroAddress,
   zeroHash,
   type Abi,
@@ -24,9 +28,12 @@ import {
   jbBuybackHookRegistryAbi,
   jbControllerAbi,
   jbMultiTerminalAbi,
+  jbOmnichainDeployerAbi,
   jbPermissionsAbi,
   jbProjectsAbi,
   jbRouterTerminalRegistryAbi,
+  jbSuckerRegistryAbi,
+  jbTokensAbi,
   revDeployerAbi,
   revLoansAbi,
   revOwnerAbi,
@@ -181,6 +188,7 @@ function setup(planDraft = draft()) {
     })),
     call: vi.fn(async (_parameters: unknown) => ({ data: '0x' as Hex })),
     estimateGas: vi.fn(async (_parameters: unknown) => 100000n),
+    request: vi.fn(async (_arguments: unknown): Promise<unknown> => []),
   };
   const rpc: RpcProvider = {
     client: () => client as unknown as PublicClient,
@@ -214,6 +222,19 @@ describe('stateless authenticated plans', () => {
     expect(new PlanService({ rpc, secret: SECRET, now: () => NOW }).inspect(sealed.token)).toEqual(
       inspected,
     );
+  });
+
+  it('says what inspection verified and what it did not', () => {
+    const { service, sealed } = setup();
+    const reviewed = service.review(sealed.token);
+    expect(reviewed).toMatchObject({
+      authentic: true,
+      expired: false,
+      contentHash: sealed.contentHash,
+    });
+    expect(Object.keys(reviewed.checks)).toEqual(['signature', 'contentHash', 'timestamps']);
+    expect(reviewed.notChecked).toContain('jb_simulate_plan');
+    expect(() => service.review(`${sealed.token.slice(0, -2)}xx`)).toThrow();
   });
 
   it('hashes the reviewed content independently of issuance time', () => {
@@ -523,6 +544,24 @@ describe('re-simulation and dependency verification', () => {
     expect(client.estimateGas).toHaveBeenCalledWith(client.call.mock.calls[0]![0]);
   });
 
+  it('decodes return values for canonical destinations and leaves others raw', async () => {
+    const { service, sealed, client } = setup();
+    client.call.mockResolvedValueOnce({
+      data: encodeAbiParameters(parseAbiParameters('uint256'), [42n]),
+    });
+    expect(await service.simulate({ token: sealed.token })).toMatchObject({
+      status: 'simulated',
+      decodedReturn: { functionName: 'pay', values: { beneficiaryTokenCount: '42' } },
+    });
+    const other = setup(draft([approval()]));
+    other.client.call.mockResolvedValueOnce({
+      data: encodeAbiParameters(parseAbiParameters('bool'), [true]),
+    });
+    expect(await other.service.simulate({ token: other.sealed.token })).not.toHaveProperty(
+      'decodedReturn',
+    );
+  });
+
   it('blocks dependent calls until exact approval transactions are confirmed', async () => {
     const { service, sealed, client, transaction } = setup(
       draft([approval(), { ...payCall(), dependsOn: [0] }]),
@@ -583,7 +622,10 @@ describe('re-simulation and dependency verification', () => {
       confirmedTransactions: [{ step: 1, hash: HASH }],
     });
     expect(result.status).toBe('blocked');
-    expect(result.dependencies[0]).toMatchObject({ step: 0, status: 'pending' });
+    expect(result).toHaveProperty(
+      'dependencies.0',
+      expect.objectContaining({ step: 0, status: 'pending' }),
+    );
     expect(client.call).not.toHaveBeenCalled();
   });
 
@@ -623,6 +665,266 @@ describe('re-simulation and dependency verification', () => {
     expect((await service.simulate({ token: sealed.token })).status).toBe('unverified');
   });
 
+  describe('chained mode', () => {
+    const twoSteps = () => draft([approval(), { ...payCall(), dependsOn: [0] }]);
+    const ok = { status: '0x1', gasUsed: '0x5208', returnData: '0x', logs: [] };
+    const revert = encodeErrorResult({
+      abi: jbMultiTerminalAbi,
+      errorName: 'JBMultiTerminal_FeeTerminalNotFound',
+    });
+
+    it('runs earlier unconfirmed steps in order in one block, as the exact sender, without overrides', async () => {
+      const { service, sealed, client } = setup(twoSteps());
+      client.request.mockResolvedValueOnce([{ calls: [ok, { ...ok, returnData: '0x01' }] }]);
+      const result = await service.simulate({ token: sealed.token, step: 1, chained: true });
+      expect(result).toMatchObject({
+        status: 'chained-simulated',
+        evidence,
+        steps: [
+          { step: 0, status: 'chained-simulated', gasUsed: '21000', returnData: '0x' },
+          { step: 1, status: 'chained-simulated', gasUsed: '21000', returnData: '0x01' },
+        ],
+      });
+      expect(client.request).toHaveBeenCalledExactlyOnceWith({
+        method: 'eth_simulateV1',
+        params: [
+          {
+            blockStateCalls: [
+              {
+                calls: [
+                  { from: ACCOUNT, to: TOKEN, data: approval().data, value: '0x0' },
+                  { from: ACCOUNT, to: getAddress(TERMINAL), data: payCall().data, value: '0x0' },
+                ],
+              },
+            ],
+            validation: false,
+          },
+          'latest',
+        ],
+      });
+      expect(client.call).not.toHaveBeenCalled();
+    });
+
+    it('chains only this chain’s steps up to the requested one', async () => {
+      const remote = { ...approval(), chainId: 10 as const };
+      const { service, sealed, client } = setup({
+        ...draft([approval(), remote, { ...payCall(), dependsOn: [0] }, approval()]),
+        evidence: [
+          { ...evidence, blockNumber: '99' },
+          { ...evidence, chainId: 10, blockNumber: '99' },
+        ],
+      });
+      client.request.mockResolvedValueOnce([{ calls: [ok, ok] }]);
+      const result = await service.simulate({ token: sealed.token, step: 2, chained: true });
+      expect(result).toHaveProperty('steps', [
+        expect.objectContaining({ step: 0 }),
+        expect.objectContaining({ step: 2 }),
+      ]);
+    });
+
+    it('names the reverting step and never reports success', async () => {
+      const { service, sealed, client } = setup(twoSteps());
+      client.request.mockResolvedValueOnce([
+        { calls: [ok, { ...ok, status: '0x0', error: { code: 3, data: revert } }] },
+      ]);
+      const result = await service.simulate({ token: sealed.token, step: 1, chained: true });
+      expect(result).toMatchObject({
+        status: 'unverified',
+        steps: [{ status: 'chained-simulated' }, { status: 'reverted' }],
+        error: {
+          step: 1,
+          code: 'CALL_REVERTED',
+          details: { selector: revert.slice(0, 10) },
+        },
+      });
+    });
+
+    it('falls back to the standard rule with a reason when the RPC rejects eth_simulateV1', async () => {
+      const { service, sealed, client } = setup(twoSteps());
+      client.request.mockRejectedValueOnce(Object.assign(new Error('x'), { code: -32601 }));
+      const result = await service.simulate({ token: sealed.token, step: 1, chained: true });
+      expect(result.status).toBe('blocked');
+      expect(result).toHaveProperty('chained.available', false);
+      expect(result).toHaveProperty('chained.reason', expect.stringContaining('eth_simulateV1'));
+    });
+
+    it('falls back when a required step is on another chain', async () => {
+      const { service, sealed, client } = setup({
+        ...draft([
+          { ...approval(), chainId: 10 },
+          { ...payCall(), dependsOn: [0] },
+        ]),
+        evidence: [
+          { ...evidence, blockNumber: '99' },
+          { ...evidence, chainId: 10, blockNumber: '99' },
+        ],
+      });
+      const result = await service.simulate({ token: sealed.token, step: 1, chained: true });
+      expect(result.status).toBe('blocked');
+      expect(result).toHaveProperty('chained.reason', expect.stringContaining('another chain'));
+      expect(client.request).not.toHaveBeenCalled();
+    });
+
+    it('keeps expiry and response checks, and refuses confirmed references', async () => {
+      const { service, sealed, client, setNow } = setup(twoSteps());
+      await expect(
+        service.simulate({
+          token: sealed.token,
+          step: 1,
+          chained: true,
+          confirmedTransactions: [{ step: 0, hash: HASH }],
+        }),
+      ).rejects.toThrow('Chained mode');
+      client.request.mockResolvedValueOnce([{ calls: [ok] }]);
+      expect(
+        await service.simulate({ token: sealed.token, step: 1, chained: true }),
+      ).toHaveProperty('error.code', 'RPC_INVALID_RESPONSE');
+      client.request.mockImplementationOnce(async () => {
+        setNow(NOW + 60_000);
+        return [{ calls: [ok, ok] }];
+      });
+      expect(
+        await service.simulate({ token: sealed.token, step: 1, chained: true }),
+      ).toHaveProperty('error.code', 'PLAN_EXPIRED');
+    });
+
+    it('tells a blocked caller the chained mode exists', async () => {
+      const { service, sealed } = setup(twoSteps());
+      expect(await service.simulate({ token: sealed.token, step: 1 })).toHaveProperty(
+        'reason',
+        expect.stringContaining('chained: true'),
+      );
+    });
+  });
+
+  describe('pay failures', () => {
+    // The terminal's minimum missed by 10 tokens, as a node returns it through viem.
+    const underMin = encodeErrorResult({
+      abi: jbMultiTerminalAbi,
+      errorName: 'JBMultiTerminal_UnderMin',
+      args: [90n, 100n],
+    });
+    const nodeRevert = (data: Hex) =>
+      new CallExecutionError(
+        new RpcRequestError({
+          body: {},
+          error: { code: 3, message: 'execution reverted', data },
+          url: 'https://rpc.invalid/secret-key',
+        }),
+        {},
+      );
+    const expected = {
+      reason: 'TERMINAL_UNDER_MIN',
+      received: '90',
+      minimum: '100',
+      message: expect.stringContaining('fewer tokens than your minimum'),
+      adjustable: 'minimum',
+      retrySlippageBps: 1100,
+      retry: expect.stringContaining('slippageBps 1100 (it was 100)'),
+    };
+    // The plan's quote summary carries the tolerance the payment was prepared with.
+    const quoted = (base: PlanDraft) => ({ ...base, summary: { amount: '100', slippageBps: 100 } });
+
+    it('names why a pay simulation reverts and how to retry, without node text', async () => {
+      const { service, sealed, client } = setup(quoted(draft()));
+      client.call.mockRejectedValueOnce(nodeRevert(underMin));
+      const result = await service.simulate({ token: sealed.token });
+      expect(result).toMatchObject({
+        status: 'unverified',
+        error: { code: 'CALL_REVERTED', payFailure: expected },
+      });
+      expect(JSON.stringify(result)).not.toContain('secret-key');
+    });
+
+    it('names a reverting pay step in a chained simulation', async () => {
+      const { service, sealed, client } = setup(
+        quoted(draft([approval(), { ...payCall(), dependsOn: [0] }])),
+      );
+      client.request.mockResolvedValueOnce([
+        {
+          calls: [
+            { status: '0x1', gasUsed: '0x5208', returnData: '0x', logs: [] },
+            {
+              status: '0x0',
+              gasUsed: '0x5208',
+              returnData: '0x',
+              logs: [],
+              error: { code: 3, data: underMin },
+            },
+          ],
+        },
+      ]);
+      const result = await service.simulate({ token: sealed.token, step: 1, chained: true });
+      expect(result).toMatchObject({ error: { step: 1, payFailure: expected } });
+    });
+
+    it("keeps a mined pay revert's cause unknown and does not replay it", async () => {
+      const { service, sealed, client, receipt } = setup();
+      receipt.status = 'reverted';
+      const calls = client.call.mock.calls.length;
+      const step = (
+        await service.verify({ token: sealed.token, transactions: [{ step: 0, hash: HASH }] })
+      ).steps[0]!;
+      expect(step.status).toBe('reverted');
+      expect(step).not.toHaveProperty('payFailure');
+      expect(client.call.mock.calls.length).toBe(calls);
+    });
+
+    it("reads a 721 payment's context from its payment quote", async () => {
+      const { service, sealed, client } = setup({
+        ...draft(),
+        operation: '721_pay',
+        summary: { nft: {}, paymentQuote: { slippageBps: 100, minimumBasis: 'explicit' } },
+      });
+      client.call.mockRejectedValueOnce(nodeRevert(underMin));
+      const result = await service.simulate({ token: sealed.token });
+      expect(result).toMatchObject({
+        error: {
+          payFailure: {
+            reason: 'TERMINAL_UNDER_MIN',
+            retry: expect.stringContaining(
+              'jb_prepare_721_pay and the same tiers, passing minReturnedTokens at or below 90',
+            ),
+          },
+        },
+      });
+    });
+
+    it('keeps an NFT purchase on jb_prepare_721_pay for a slippage retry', async () => {
+      const { service, sealed, client } = setup({
+        ...draft(),
+        operation: '721_pay',
+        summary: { nft: {}, paymentQuote: { slippageBps: 100, minimumBasis: 'prepareUserPay' } },
+      });
+      client.call.mockRejectedValueOnce(nodeRevert(underMin));
+      const failure = ((await service.simulate({ token: sealed.token })) as any).error.payFailure;
+      expect(failure).toMatchObject({ retrySlippageBps: 1100 });
+      expect(failure.retry).toContain(
+        'jb_prepare_721_pay and the same tiers, with slippageBps 1100',
+      );
+      expect(failure.retry).not.toContain('jb_prepare_pay ');
+    });
+
+    it("points a buyback miss at the caller's metadata when the plan used it", async () => {
+      const hookMiss =
+        `0xe2d708a9${encodeAbiParameters(parseAbiParameters('uint256, uint256'), [380n, 396n]).slice(2)}` as Hex;
+      const { service, sealed, client } = setup({
+        ...draft(),
+        summary: { amount: '100', slippageBps: 100, hookMinimumSource: 'caller metadata' },
+      });
+      client.call.mockRejectedValueOnce(nodeRevert(hookMiss));
+      const result = await service.simulate({ token: sealed.token });
+      expect(result).toMatchObject({
+        error: {
+          payFailure: {
+            reason: 'BUYBACK_SLIPPAGE_EXCEEDED',
+            retry: expect.stringContaining('metadata the caller passed'),
+          },
+        },
+      });
+    });
+  });
+
   it('reports execution reverts without claiming simulation success', async () => {
     const { service, sealed, client } = setup();
     client.call.mockRejectedValueOnce(new Error('reverted'));
@@ -632,7 +934,7 @@ describe('re-simulation and dependency verification', () => {
 });
 
 describe('canonical launch and payout operation evidence', () => {
-  it('verifies exact cash-out holder, project, beneficiary, burned amount and reclaimed minimum', async () => {
+  it('verifies exact cash out holder, project, beneficiary, burned amount and reclaimed minimum', async () => {
     const call: PreparedCall = {
       ...payCall(),
       data: encodeFunctionData({
@@ -852,6 +1154,29 @@ describe('extension receipt evidence', () => {
     expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(true);
     receipt.logs = [
       abiLog(jbPermissionsAbi, 'OperatorPermissionsSet', { ...args, operator: TOKEN }, permissions),
+    ];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(false);
+  });
+
+  it('verifies a ruleset queue through JBOmnichainDeployer by its controller event', async () => {
+    const deployer = v6Address('JBOmnichainDeployer', 1);
+    const plan = planFor(
+      deployer,
+      jbOmnichainDeployerAbi,
+      'queueRulesetsOf',
+      [7n, [], 'terms'],
+      'ruleset-change',
+    );
+    const { service, sealed, receipt } = setup(plan);
+    const event = { rulesetId: 1n, projectId: 7n, memo: 'terms', caller: deployer };
+    receipt.logs = [abiLog(jbControllerAbi, 'QueueRulesets', event, CONTROLLER)];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(true);
+    receipt.logs = [
+      abiLog(jbControllerAbi, 'QueueRulesets', { ...event, caller: ACCOUNT }, CONTROLLER),
+    ];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(false);
+    receipt.logs = [
+      abiLog(jbControllerAbi, 'QueueRulesets', { ...event, projectId: 8n }, CONTROLLER),
     ];
     expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(false);
   });
@@ -1433,6 +1758,144 @@ describe('extension receipt evidence', () => {
     const { service, sealed, receipt } = setup(draft([{ ...payCall(), to: OTHER }]));
     const router = deploymentAddress('JBRouterTerminal', 1)!;
     receipt.logs = [payLog({ caller: router, payer: router })];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(false);
+  });
+});
+
+describe('ERC-20, project URI and omnichain launch evidence', () => {
+  const planFor = (
+    to: Address,
+    abi: Abi,
+    functionName: string,
+    args: readonly unknown[],
+    operation: string,
+  ): PlanDraft => ({
+    ...draft([
+      {
+        chainId: 1,
+        to,
+        data: encodeFunctionData({ abi, functionName, args }),
+        value: '0',
+        label: functionName,
+        decoded: { functionName, args },
+        dependsOn: [],
+      },
+    ]),
+    operation,
+  });
+  const params = (token: string) => ({ token, transactions: [{ step: 0, hash: HASH }] });
+
+  it('verifies deployERC20For from the controller and token events', async () => {
+    const plan = planFor(
+      CONTROLLER,
+      jbControllerAbi,
+      'deployERC20For',
+      [7n, 'Lattice', 'LATT', HASH2],
+      'deploy_erc20',
+    );
+    const { service, sealed, receipt } = setup(plan);
+    const tokens = v6Address('JBTokens', 1);
+    const controllerEvent = abiLog(
+      jbControllerAbi,
+      'DeployERC20',
+      { projectId: 7n, deployer: ACCOUNT, salt: HASH2, saltHash: HASH, caller: ACCOUNT },
+      CONTROLLER,
+    );
+    const tokenEvent = (symbol: string) =>
+      abiLog(
+        jbTokensAbi,
+        'DeployERC20',
+        { projectId: 7n, token: TOKEN, name: 'Lattice', symbol, salt: HASH, caller: CONTROLLER },
+        tokens,
+        1,
+      );
+    receipt.logs = [controllerEvent, tokenEvent('LATT')];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(true);
+    receipt.logs = [controllerEvent, tokenEvent('OTHER')];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(false);
+  });
+
+  it('verifies setUriOf only with the exact SetUri event', async () => {
+    const plan = planFor(
+      CONTROLLER,
+      jbControllerAbi,
+      'setUriOf',
+      [7n, 'ipfs://new'],
+      'set_project_uri',
+    );
+    const { service, sealed, receipt } = setup(plan);
+    const setUri = (uri: string) =>
+      abiLog(jbControllerAbi, 'SetUri', { projectId: 7n, uri, caller: ACCOUNT }, CONTROLLER);
+    receipt.logs = [setUri('ipfs://new')];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(true);
+    receipt.logs = [setUri('ipfs://old')];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(false);
+  });
+
+  it('verifies an omnichain launch: project, NFT hook, rulesets, local suckers and owner', async () => {
+    const deployer = v6Address('JBOmnichainDeployer', 1);
+    const registry = v6Address('JBSuckerRegistry', 1);
+    const lane = {
+      deployer: OTHER,
+      peer: zeroHash,
+      mappings: [{ localToken: NATIVE_TOKEN, minGas: 200_000, remoteToken: zeroHash }],
+    };
+    const plan = planFor(
+      deployer,
+      jbOmnichainDeployerAbi,
+      'launchProjectFor',
+      [
+        ACCOUNT,
+        'ipfs://project',
+        [],
+        [],
+        'launch',
+        { deployerConfigurations: [lane], salt: HASH2 },
+      ],
+      'omnichain_launch',
+    );
+    delete plan.project;
+    const { service, sealed, receipt } = setup(plan);
+    const suckerLog = (configuration: typeof lane) =>
+      abiLog(
+        jbSuckerRegistryAbi,
+        'SuckerDeployedFor',
+        { projectId: 12n, sucker: TOKEN, configuration, caller: deployer },
+        registry,
+        3,
+      );
+    receipt.logs = [
+      abiLog(
+        jbProjectsAbi,
+        'Create',
+        { projectId: 12n, owner: deployer, caller: deployer },
+        PROJECTS,
+      ),
+      abiLog(
+        jb721TiersHookDeployerAbi,
+        'HookDeployed',
+        { projectId: 12n, hook: TOKEN, caller: deployer },
+        v6Address('JB721TiersHookDeployer', 1),
+        1,
+      ),
+      abiLog(
+        jbControllerAbi,
+        'LaunchRulesets',
+        {
+          rulesetId: 100n,
+          projectId: 12n,
+          projectUri: 'ipfs://project',
+          memo: 'launch',
+          caller: deployer,
+        },
+        CONTROLLER,
+        2,
+      ),
+      suckerLog(lane),
+      abiLog(jbProjectsAbi, 'Transfer', { from: deployer, to: ACCOUNT, tokenId: 12n }, PROJECTS, 4),
+    ];
+    expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(true);
+    receipt.logs[3] = suckerLog({ ...lane, deployer: TOKEN });
     expect((await service.verify(params(sealed.token))).outcomeVerified).toBe(false);
   });
 });

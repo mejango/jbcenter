@@ -190,15 +190,25 @@ describe('transport-independent protocol operations', () => {
       kind: 'prepare',
       transaction: false,
     });
-    for (const id of ['publish_intent', 'deploy_intent']) {
+    expect(operations.get('prepare_nft_metadata')).toMatchObject({
+      kind: 'prepare',
+      sources: ['model'],
+      transaction: false,
+      effects: { externalMutation: false, idempotent: true },
+    });
+    // Naming a failed chain with no bundle queues a new funded attempt, so a deploy request is not idempotent.
+    for (const [id, idempotent] of [
+      ['publish_intent', true],
+      ['deploy_intent', false],
+    ] as const) {
       expect(operations.get(id)).toMatchObject({
         kind: 'center-write',
         sources: ['center'],
         transaction: false,
-        effects: { externalMutation: true, idempotent: true },
+        effects: { externalMutation: true, idempotent },
       });
     }
-    for (const id of ['pin_project_logo', 'pin_project_metadata']) {
+    for (const id of ['pin_project_logo', 'pin_project_metadata', 'pin_nft_metadata']) {
       expect(operations.get(id)).toMatchObject({
         kind: 'metadata-write',
         sources: ['publication'],
@@ -211,16 +221,18 @@ describe('transport-independent protocol operations', () => {
     }
   });
 
-  it.each(['pin_project_logo', 'pin_project_metadata'])(
+  it.each(['pin_project_logo', 'pin_project_metadata', 'pin_nft_metadata'])(
     'rejects onchain source selection before invoking %s',
     async (id) => {
       const logo = vi.spyOn(services.metadata, 'pinLogo');
       const metadata = vi.spyOn(services.metadata, 'pin');
+      const nft = vi.spyOn(services.metadata, 'pinNft');
       await expect(operations.execute(id, {}, { source: 'onchain' })).rejects.toMatchObject({
         code: 'SOURCE_NOT_SUPPORTED',
       });
       expect(logo).not.toHaveBeenCalled();
       expect(metadata).not.toHaveBeenCalled();
+      expect(nft).not.toHaveBeenCalled();
     },
   );
 
@@ -356,7 +368,11 @@ describe('transport-independent protocol operations', () => {
     const capture = new DomainError('TEST_CAPTURE', 'Only record the validated service input.');
     const quote = vi.spyOn(services.payments, 'quotePay').mockRejectedValue(capture);
     await expect(operations.execute('quote_pay', PAY_INPUT)).rejects.toBe(capture);
-    expect(quote).toHaveBeenCalledWith({ ...PAY_INPUT, project: PROJECT, slippageBps: 100 });
+    expect(quote).toHaveBeenCalledWith({
+      ...PAY_INPUT,
+      project: PROJECT,
+      slippageBps: 100,
+    });
     expect(quote.mock.calls[0]?.[0].amount).toBe('9007199254740995');
     expect(quote.mock.calls[0]?.[0].project.projectId).toBe('9007199254740993');
   });
@@ -371,7 +387,7 @@ describe('transport-independent protocol operations', () => {
     expect(account.mock.calls[0]?.[0].network).toBeUndefined();
   });
 
-  it('reads only on-chain project state when explicitly selected and never falls back to the indexer', async () => {
+  it('reads only onchain project state when explicitly selected and never falls back to the indexer', async () => {
     const state = onchainProject();
     const onchain = vi.spyOn(services.projects, 'getProject').mockResolvedValue(state);
     const indexed = vi.spyOn(services.bendystraw, 'getProject');
@@ -391,6 +407,28 @@ describe('transport-independent protocol operations', () => {
       operations.execute('get_project', { project: PROJECT }, { source: 'onchain' }),
     ).rejects.toBe(unavailable);
     expect(indexed).not.toHaveBeenCalled();
+  });
+
+  it('finds an omnichain group from one of its projects', async () => {
+    const project = { chainId: 8453 as const, projectId: '14' };
+    const indexed = vi
+      .spyOn(services.bendystraw, 'getProject')
+      .mockResolvedValue({ suckerGroupId: 'group-14' } as never);
+    const group = vi
+      .spyOn(services.bendystraw, 'getSuckerGroup')
+      .mockResolvedValue({ group: null, projects: { items: [] } } as never);
+    await operations.execute('get_omnichain_group', { project });
+    expect(indexed).toHaveBeenCalledWith({ ...project, version: 6 });
+    expect(group).toHaveBeenCalledWith({ id: 'group-14', chainId: 8453 });
+    await operations.execute('get_omnichain_group', { id: 'group-6' });
+    expect(group).toHaveBeenLastCalledWith({ id: 'group-6', network: 'mainnet' });
+    await expect(
+      operations.execute('get_omnichain_group', { id: 'group-6', project }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    indexed.mockResolvedValue(null);
+    await expect(operations.execute('get_omnichain_group', { project })).rejects.toMatchObject({
+      code: 'NOT_INDEXED',
+    });
   });
 
   it('reads only indexed project data and keeps missing and unavailable observations distinct', async () => {
@@ -429,6 +467,7 @@ describe('transport-independent protocol operations', () => {
     expect(result).not.toHaveProperty('undeployed');
     expect(search).toHaveBeenCalledWith({
       query: 'V6 project',
+      match: 'name',
       chainId: 84532,
       network: undefined,
       cursor: 'indexer-cursor',
@@ -513,7 +552,11 @@ describe('transport-independent protocol operations', () => {
     const seal = vi.spyOn(services.plans, 'seal');
     const simulate = vi.spyOn(services.plans, 'simulate');
     const result = await operations.prepare('prepare_pay', PAY_INPUT);
-    expect(prepare).toHaveBeenCalledWith({ ...PAY_INPUT, project: PROJECT, slippageBps: 100 });
+    expect(prepare).toHaveBeenCalledWith({
+      ...PAY_INPUT,
+      project: PROJECT,
+      slippageBps: 100,
+    });
     expect(result).toMatchObject({
       operation: 'pay',
       account: ACCOUNT,
@@ -552,6 +595,7 @@ describe('transport-independent protocol operations', () => {
       call,
       estimateGas,
       getBlock: async () => ({ hash: BLOCK_HASH }),
+      request: async () => [{ calls: [{ status: '0x1', gasUsed: '0x5208', returnData: '0x' }] }],
     } as unknown as PublicClient;
     vi.spyOn(services.rpc, 'snapshot').mockResolvedValue({
       client,
@@ -563,8 +607,16 @@ describe('transport-independent protocol operations', () => {
     };
     expect(prepared).toMatchObject({
       preflight: { status: 'known', value: { status: 'simulated' } },
-      execution: { mode: 'external-wallet', broadcastByServer: false, steps: 1 },
+      execution: {
+        mode: 'external-wallet',
+        broadcastByServer: false,
+        steps: 1,
+        note: expect.stringContaining('chained: true'),
+      },
     });
+    expect(
+      await operations.execute('simulate_plan', { token: prepared.token, chained: true }),
+    ).toMatchObject({ status: 'chained-simulated', steps: [{ step: 0 }] });
     const expectedCall = {
       account: ACCOUNT,
       to: TERMINAL,
@@ -656,6 +708,8 @@ describe('transport-independent protocol operations', () => {
       'prepare_intent',
       'prepare_project_metadata',
       'pin_project_metadata',
+      'prepare_nft_metadata',
+      'pin_nft_metadata',
     ]) {
       await expect(operations.prepare(id, {})).rejects.toMatchObject({
         code: 'NOT_TRANSACTION_OPERATION',

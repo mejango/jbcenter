@@ -1,17 +1,10 @@
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 
-await build({
+/** The browser bundles Center serves. */
+export const webBuildOptions = {
   absWorkingDir: fileURLToPath(new URL("../../", import.meta.url)),
-  entryPoints: {
-    "wallet-recovery": "src/rest/web/walletRecoveryJourney.ts",
-    "wallet-device": "src/rest/web/walletDevice.ts",
-    "wallet-signup": "src/rest/web/walletSignup.ts",
-    "wallet-payment": "src/rest/web/walletPayment.ts",
-    wallet: "src/rest/web/wallet.ts",
-    accounts: "src/rest/web/main.ts",
-    docs: "src/rest/docs/main.ts",
-  },
+  entryPoints: { docs: "src/rest/docs/main.ts", "chat-boot": "src/chat/web/boot.ts", chat: "src/chat/web/main.ts" },
   outdir: ".generated/rest",
   bundle: true,
   platform: "browser",
@@ -20,4 +13,6 @@ await build({
   minify: true,
   sourcemap: false,
   legalComments: "eof",
-});
+};
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) await build(webBuildOptions);

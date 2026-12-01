@@ -24,7 +24,7 @@ SDK source is taken from the repository currently named `juice-sdk-v4`, specific
 
 | Repository                                                             | Selected material                                                                                                                                                                                                                                            |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `nana-core-v6`                                                         | All `src` Solidity: MultiTerminal, TerminalStore, Controller, Rulesets, Permissions, Directory, Tokens, Splits, Prices, Projects, fund-access limits, cash-out/fee/surplus/currency math, metadata packing, interfaces, structures, and supporting contracts |
+| `nana-core-v6`                                                         | All `src` Solidity: MultiTerminal, TerminalStore, Controller, Rulesets, Permissions, Directory, Tokens, Splits, Prices, Projects, fund-access limits, cash out/fee/surplus/currency math, metadata packing, interfaces, structures, and supporting contracts |
 | `deploy-all-v6`                                                        | README, architecture, risks, administration and deployment runbook, including per-chain execution and migration status                                                                                                                                       |
 | `nana-permission-ids-v6`, `nana-ownable-v6`                            | All source: permission IDs and ownership helpers                                                                                                                                                                                                             |
 | `revnet-core-v6`                                                       | All source: Loans, Deployer, Owner, interfaces, structures, and supporting contracts                                                                                                                                                                         |
@@ -69,6 +69,12 @@ The source workspace is the EVM workspace containing `extensions/jbcenter/mcp`. 
 ```sh
 npm run knowledge:sync -- --workspace /path/to/evm --skills /path/to/juicebox-skills
 npm run knowledge:sync -- --workspace /path/to/evm --skills /path/to/juicebox-skills --output /tmp/review-knowledge.json
+```
+
+To refresh one repository and keep every other document exactly as the committed bundle has it, name it with `--only`. The other repositories are not read and need not be checked out:
+
+```sh
+npm run knowledge:sync -- --skills /path/to/juicebox-skills --only juicebox-skills
 ```
 
 For an environment that blocks the `tsx` CLI's IPC socket, its Node import loader performs the same operation without that socket:

@@ -6,12 +6,20 @@ interface CapabilityEntry {
 const areas = [
   {
     id: 'metadata',
-    title: 'V6 project metadata and IPFS publication',
-    tools: ['pin_project_logo', 'prepare_project_metadata', 'pin_project_metadata'],
-    references: ['JB Center', 'jb-project-metadata'],
+    title: 'V6 project and NFT metadata publication to IPFS',
+    tools: [
+      'pin_project_logo',
+      'prepare_project_metadata',
+      'pin_project_metadata',
+      'prepare_nft_metadata',
+      'pin_nft_metadata',
+    ],
+    references: ['JB Center', 'jb-project-metadata', 'jb-721-tier-content'],
     limits: [
       'Preparation returns exact new metadata for review; it does not merge an existing document.',
       'Pinning publishes the reviewed JSON publicly and requires explicit user authorization.',
+      'NFT metadata preserves attributes and custom JSON fields within 64 KiB. Use the NFT tools for shop tier metadata, not the project metadata schema. Pinning does not configure a tier or change its token URI resolver.',
+      'For NFT artwork, use jb_pin_project_logo and put its returned logoUri in metadata.image before preparing the NFT JSON. Images and JSON are separate uploads under the same pin quota.',
       'The metadata token is not approval. jb_pin_project_logo is the only tool that uploads image bytes: one PNG, JPEG, GIF, WebP or inert SVG of at most 1 MiB, returned as the ipfs:// logoUri; HTTPS logoUri values are rejected because first-party webclients do not render them.',
       'Upload errors can leave public content behind; cancellation does not roll back publication.',
     ],
@@ -26,6 +34,7 @@ const areas = [
       'get_rulesets',
       'get_position',
       'get_account',
+      'get_holders',
       'get_activity',
       'get_indexer_status',
       'get_permissions',
@@ -33,12 +42,12 @@ const areas = [
     references: ['JBController', 'JBTerminalStore', 'Bendystraw', 'JB Center'],
     limits: [
       'V6 only. Every identity includes chain and project ID.',
-      'Indexed positions and event pages have explicit coverage; current balances are read on-chain.',
+      'Indexed positions and event pages have explicit coverage; current balances are read onchain.',
     ],
   },
   {
     id: 'payments',
-    title: 'Payments, cash-outs and payouts',
+    title: 'Payments, cash outs and payouts',
     tools: [
       'quote_pay',
       'prepare_pay',
@@ -61,8 +70,8 @@ const areas = [
       'Quotes do not claim globally optimal market routing.',
       'Custom hooks, partial swaps and nested forwarding require their own supported adapters.',
       'A recorded gateway forwards into ROUTER. Failed protocol-fee or protocol-payer calls can remain in gateway custody; transaction confirmation does not prove payment settlement or forgiveness.',
-      'Buyback 1.4 pay metadata has three words: amountToSwapWith, minimumSwapAmountOut and skipSplits. Two-word pay entries revert; a derived TWAP-floor miss falls back to minting while explicit settlement minima still apply.',
-      'USDC/native and USDC/ETH prices use the live project/default JBPrices feed selection. A ratio-feed deployment record does not establish registration, current price or mixed-balance cash-out output.',
+      'The current buyback hook (1.4) takes three-word pay metadata: amountToSwapWith, minimumSwapAmountOut and skipSplits. Two-word pay entries revert on it; a derived TWAP-floor miss falls back to minting while explicit settlement minima still apply. Some projects still use the retired 1.1.1 hook; jb_quote_pay names the version in buybackHook. On 1.4, jb_quote_pay and jb_prepare_pay take skipSplits to send pool-bought tokens to the beneficiary without the reserved split.',
+      'USDC/native and USDC/ETH prices use the live project/default JBPrices feed selection. A ratio-feed deployment record does not establish registration, current price or mixed-balance cash out output.',
     ],
   },
   {
@@ -73,10 +82,13 @@ const areas = [
       'preview_ruleset_change',
       'prepare_ruleset_change',
       'prepare_launch',
+      'prepare_deploy_erc20',
+      'prepare_set_project_uri',
     ],
     references: ['JBRulesets', 'JBFundAccessLimits', 'JBSplits', 'JBController'],
     limits: [
       'Core launch is an explicit composition. NFT and revnet launch semantics are separate.',
+      'After a launch, jb_prepare_deploy_erc20 adds the ERC-20 and jb_prepare_set_project_uri sets the metadata URI. Each acts on one chain.',
       'Scenarios report assumptions; future approval-hook outcomes are not predicted.',
     ],
   },
@@ -128,6 +140,7 @@ const areas = [
     title: 'Revnet economics, deployment and loans',
     tools: [
       'get_revnet',
+      'suggest_revnet_start',
       'prepare_revnet_deploy',
       'prepare_auto_issue',
       'quote_loan',
@@ -139,6 +152,7 @@ const areas = [
     limits: [
       'Loan debt, capacity, and liquid proceeds are distinct.',
       'Conditional fee fallback produces a proceeds range rather than a false exact prediction.',
+      'Model stages with jb_model_economics, passing revnet as a project or as the deploy config.',
     ],
   },
   {
@@ -147,6 +161,7 @@ const areas = [
     tools: [
       'get_bridges',
       'get_omnichain_group',
+      'prepare_omnichain_launch',
       'prepare_bridge_claim',
       'prepare_accounting_sync',
     ],
@@ -154,6 +169,7 @@ const areas = [
     limits: [
       'Cross-chain reads report independent blocks.',
       'Accounting synchronization is separate from token bridging and claim settlement.',
+      'jb_prepare_omnichain_launch links chains the SDK registry has sucker deployers for: all mainnets or all testnets. Native or same-address accounting tokens only.',
     ],
   },
   {
@@ -172,7 +188,7 @@ const areas = [
     limits: [
       'The server holds no wallet key: it never signs and never broadcasts a transaction.',
       'publish_intent stores an envelope the user already signed; it is a persistent publication, not wallet approval, and there is no edit, replace or withdraw.',
-      'deploy_intent requests Center-funded execution of the committed calls, for every sponsored chain or for a named subset. Queued rows are not confirmations, a failed row is terminal for that chain, and every chain of one intent is deployed by the same sender.',
+      'deploy_intent requests Center-funded execution of the committed calls, for every sponsored chain or for a named subset. Queued rows are not confirmations and an error on one is a waiting reason, a failed row is asked for again only when chainIds names it and it has no bundleUuid, and every chain of one intent is deployed by the same sender.',
       'Plan tokens expire for simulation; expired tokens remain inspectable for receipt verification.',
       'Nested Safe/Relayr execution cannot be claimed verified without matching inner-call evidence.',
     ],
@@ -205,9 +221,9 @@ export function capabilityCatalog(tools: CapabilityEntry[], publicOrigin: string
     protocolVersion: 6,
     publicOrigin,
     amountEncoding:
-      'All asset amounts and uint256 identifiers are base-10 integer strings with explicit currency and decimal context.',
+      'All asset amounts and uint256 identifiers are base-10 integer strings with explicit currency and decimal context. Amounts, weights, prices and IDs take strings only; bounded fields (percents, durations, timestamps, chain IDs, small counts) also accept a JSON number up to 2^53 - 1.',
     execution:
-      'V6 reads, pure models, unsigned authenticated transaction plans and receipt verification. Explicitly authorized logo and metadata publication is available through jb_pin_project_logo and jb_pin_project_metadata when a publisher is configured. Already-signed project intents can be published and their sponsored deploy requested through jb_publish_intent and jb_deploy_intent. Blockchain signing/execution remain in the external wallet.',
+      'V6 reads, pure models, unsigned authenticated transaction plans and receipt verification. Explicitly authorized logo and metadata publication is available through jb_pin_project_logo, jb_pin_project_metadata and jb_pin_nft_metadata when a publisher is configured. Already-signed project intents can be published and their sponsored deploy requested through jb_publish_intent and jb_deploy_intent. Blockchain signing/execution remain in the external wallet.',
     families: areas.map((area) => ({
       ...area,
       tools: area.tools

@@ -4,7 +4,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import { beforeAll, describe, expect, it } from "vitest";
 import { operationDescriptors } from "../src/rest/app.js";
 import { getContractCatalog } from "../src/rest/contracts/catalog.js";
-import { apiDocsCss, apiDocsPage, buildRestOpenApi, type OpenApiDocument } from "../src/rest/docs/index.js";
+import { apiDocsCss, apiDocsPage, apiReferencePages, apiSearchTerms, apiTermsPath, buildRestOpenApi, type OpenApiDocument } from "../src/rest/docs/index.js";
 import { createIndexerReadService } from "../src/rest/indexer/index.js";
 
 const origin = "https://juicebox.center";
@@ -50,19 +50,13 @@ describe("REST OpenAPI contract", () => {
   });
 
   it("covers every registered HTTP route with matching methods and path parameters", async () => {
-    const files = ["../src/rest/app.ts", "../src/rest/auth/router.ts"];
+    const files = ["../src/rest/app.ts"];
     for (const file of files) {
       const source = await readFile(new URL(file, import.meta.url), "utf8");
       for (const match of source.matchAll(/(?:app|router)\.(get|post|patch|delete)\((["'])([^"']+)\2/g)) {
         const path = match[3] === "/" ? "/api/v1" : `/api/v1${match[3]!.replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, "{$1}")}`;
         expect(spec.paths[path]?.[match[1]!], `${match[1]} ${path}`).toBeDefined();
       }
-    }
-    for (const kind of ["activation", "revocation"]) {
-      const operation = spec.paths[`/api/v1/smart-accounts/sessions/{id}/${kind}-plans`]?.post;
-      expect(operation, `${kind} lifecycle route`).toBeDefined();
-      expect(operation?.["x-auth"]).toMatchObject({ ownerOnly: true, idempotencyRequired: true });
-      expect(operation?.responses).toHaveProperty("201");
     }
     const ids = new Set<string>();
     for (const [path, methods] of Object.entries(spec.paths)) {
@@ -102,38 +96,49 @@ describe("REST OpenAPI contract", () => {
     }
   });
 
-  it("models custom request signatures, public discovery, JSON query serialization and distinct transaction signatures", () => {
-    for (const methods of Object.values(spec.paths)) for (const operation of Object.values(methods)) {
-      const auth = operation["x-auth"] as { scheme: string; idempotencyRequired: boolean };
-      const parameters = operation.parameters as Record<string, unknown>[];
-      const headers = parameters.map((parameter) => typeof parameter.$ref === "string" ? resolvePointer(parameter.$ref) as Record<string, unknown> : parameter).filter((parameter) => parameter.in === "header");
-      if (auth.scheme === "public") expect(headers).toHaveLength(0);
-      else {
-        for (const name of ["Account", "Signer", "Issued-At", "Expires-At", "Nonce", "Signature"]) {
-          expect(headers.some((header) => header.name === `X-Juicebox-${name}` && header.required === true)).toBe(true);
-        }
-        expect(headers.find((header) => header.name === "Idempotency-Key")?.required).toBe(auth.idempotencyRequired);
-      }
+  it("documents NFT preparation and its extensible JSON without exposing pinning as a read", () => {
+    const path = spec.paths["/api/v1/operations/prepare_nft_metadata"];
+    expect(path?.get?.["x-operation"]).toBe("prepare_nft_metadata");
+    expect(path?.get?.["x-source"]).toEqual(["model"]);
+    expect(path?.get?.["x-effects"]).toEqual({ externalMutation: false, idempotent: true });
+    expect(path?.post).toBeUndefined();
+    const idParameter = (spec.paths["/api/v1/operations/{id}"]!.get!.parameters as Record<string, unknown>[])
+      .find((parameter) => parameter.name === "id")!;
+    const ids = (idParameter.schema as { enum: string[] }).enum;
+    expect(ids).toContain("prepare_nft_metadata");
+    for (const id of ["pin_nft_metadata", "pin_project_metadata", "pin_project_logo"]) {
+      expect(ids).not.toContain(id);
+      expect(spec.paths[`/api/v1/operations/${id}`]).toBeUndefined();
     }
-    const method = spec.paths["/api/v1/protocol/read"]!.get!;
-    const args = (method.parameters as Record<string, unknown>[]).find((parameter) => parameter.name === "args")!;
-    expect(args.content).toHaveProperty("application/json");
-    expect(args.schema).toBeUndefined();
-    expect(spec.components.schemas.SignedTransactionSubmission!.required).toEqual(["rawSignedTransaction"]);
-    expect(spec.paths["/api/v1/plans"]!.post!.responses).toHaveProperty("201");
-    expect(spec.paths["/api/v1/plans/{id}/submissions"]!.post!.responses).toHaveProperty("202");
-    expect(spec.paths["/api/v1/accounts/enroll"]!.post!.responses).toHaveProperty("200");
-    const onboarding = spec.paths["/api/v1/smart-accounts/onboarding"]!.post!;
-    expect(onboarding["x-auth"]).toMatchObject({ scheme: "public", idempotencyRequired: false });
-    expect(onboarding["x-body-approval"]).toMatchObject({ required: true,
-      owner: { field: "signature", primaryType: "SetupAccount" },
-      browser: { field: "proofSignature", primaryType: "CenterSetupProof" },
-      transactionAuthority: false, onchainSessionAuthority: false });
-    expect(onboarding.responses).toHaveProperty("201");
-    expect(JSON.stringify(spec)).not.toMatch(/"(?:bearer|oauth2|apiKey)"/);
+    const schemas = JSON.stringify({ $id: "urn:juicebox:nft-input-schemas", $defs: spec.components.schemas })
+      .replaceAll("#/components/schemas/", "#/$defs/");
+    const ajv = new Ajv2020({ strict: false, validateFormats: false });
+    ajv.addSchema(JSON.parse(schemas));
+    const validate = ajv.compile({ $ref: "urn:juicebox:nft-input-schemas#/$defs/OperationInput_prepare_nft_metadata" });
+    expect(validate({ version: 6, metadata: { categoryName: "Access",
+      attributes: [{ trait_type: "Credits", value: 100 }], custom: { nested: [null, true, "value"] } } }), JSON.stringify(validate.errors)).toBe(true);
+    expect(validate({ version: 6, metadata: [] })).toBe(false);
+    expect(validate({ version: 5, metadata: {} })).toBe(false);
   });
 
-  it("validates durable plan inputs and lossless numbers from the published components", () => {
+  it("exposes only public protocol routes and stateless drafts", () => {
+    for (const methods of Object.values(spec.paths)) for (const operation of Object.values(methods)) {
+      expect(operation["x-auth"]).toEqual({ scheme: "public" });
+      expect(operation.security).toEqual([]);
+      expect((operation.parameters as Record<string, unknown>[]).some(parameter => parameter.in === "header")).toBe(false);
+    }
+    const method = spec.paths["/api/v1/protocol/read"]!.get!;
+    const args = (method.parameters as Record<string, unknown>[]).find(parameter => parameter.name === "args")!;
+    expect(args.content).toHaveProperty("application/json");
+    expect(args.schema).toBeUndefined();
+    expect(spec.paths["/api/v1/plans"]!.post!.responses).toHaveProperty("200");
+    for (const path of ["/accounts/enroll", "/plans/{id}", "/plans/{id}/submissions", "/smart-accounts/onboarding", "/user-operations"])
+      expect(spec.paths[`/api/v1${path}`]).toBeUndefined();
+    for (const name of ["Account", "BotGrant", "Plan", "SignedTransactionSubmission", "TransactionApproval"])
+      expect(spec.components.schemas[name]).toBeUndefined();
+  });
+
+  it("validates unsigned draft inputs and lossless numbers from the published components", () => {
     const serialized = JSON.stringify({ $id: "urn:juicebox:test-schemas", $defs: spec.components.schemas }).replaceAll("#/components/schemas/", "#/$defs/");
     const ajv = new Ajv2020({ strict: false, validateFormats: false });
     ajv.addSchema(JSON.parse(serialized));
@@ -149,9 +154,7 @@ describe("REST OpenAPI contract", () => {
     expect(amount((1n << 256n).toString())).toBe(false);
     expect(amount(1000000000000000000)).toBe(false);
     expect(amount("1e18")).toBe(false);
-    const grant = ajv.compile({ $ref: "urn:juicebox:test-schemas#/$defs/BotScopes" });
-    for (const scopes of [["read"], ["read", "plan"], ["read", "plan", "relay"]]) expect(grant(scopes)).toBe(true);
-    for (const scopes of [[], ["relay"], ["plan"], ["read", "relay"], ["plan", "read"], ["read", "read"]]) expect(grant(scopes)).toBe(false);
+
   });
 
   it("validates an actual normalized indexer response and its distinct list/read integer bounds", async () => {
@@ -176,6 +179,41 @@ describe("REST OpenAPI contract", () => {
 });
 
 describe("static REST documentation", () => {
+  it("indexes every parameter, request and response field name at any depth", () => {
+    const object = (properties: Record<string, unknown>) => ({ type: "object", properties });
+    const fixture = {
+      tags: [], components: {
+        schemas: {
+          // A cycle: a node's children are nodes.
+          Node: object({ nodeLabel: { type: "string" }, children: { type: "array", items: { $ref: "#/components/schemas/Node" } } }),
+          Deep: object({ levelOne: object({ levelTwo: object({ levelThree: object({ deepestRequestField: { type: "string" } }) }) }) }),
+        },
+        requestBodies: { Body: { content: { "application/json": { schema: { $ref: "#/components/schemas/Deep" } } } } },
+        parameters: { Cursor: { name: "pageCursor", in: "query", schema: object({ cursorPart: { type: "string" } }) } },
+      },
+      paths: {
+        "/things": { post: {
+          operationId: "makeThing", tags: [],
+          parameters: [{ $ref: "#/components/parameters/Cursor" }, { name: "thingId", in: "path", schema: { type: "string" } }],
+          requestBody: { $ref: "#/components/requestBodies/Body" },
+          responses: {
+            "201": { content: { "application/json": { schema: object({
+              items: { type: "array", items: { oneOf: [object({ firstVariantField: { type: "string" } }), object({ secondVariantField: { type: "string" } })] } },
+              tree: { $ref: "#/components/schemas/Node" },
+            }) } } },
+            "400": { content: { "application/json": { schema: object({ errorOnlyField: { type: "string" } }) } } },
+          },
+        } },
+      },
+    } as unknown as OpenApiDocument;
+    expect(apiSearchTerms(fixture).makeThing!.split(" ").sort()).toEqual([
+      "children", "cursorPart", "deepestRequestField", "firstVariantField", "items", "levelOne", "levelThree", "levelTwo",
+      "nodeLabel", "pageCursor", "secondVariantField", "thingId", "tree",
+    ]);
+    // The referenced body's fields reach its tables too.
+    expect(apiReferencePages(fixture).get("makeThing")).toContain("<code>levelOne</code>");
+  });
+
   it("renders escaped, responsive docs with local progressive enhancement", () => {
     const unsafe = structuredClone(spec);
     unsafe.paths["/api/v1"]!.get!.summary = '<img src=x onerror="alert(1)">';
@@ -188,10 +226,27 @@ describe("static REST documentation", () => {
     expect(html).toContain('src="/assets/docs.js"');
     expect(html).not.toContain('<script>alert');
     expect(html).toContain('href="/assets/api.css"');
-    expect(html).toContain("Request body");
-    expect(html).toContain("Response 201");
-    expect(html).toContain('<code>planId</code>');
-    expect(html).toContain("Parameters");
+    // Field tables load per endpoint; the page keeps only their names, for the filter.
+    expect(html).not.toContain("schema-fields");
+    expect(html).toMatch(/data-terms="\/api\/terms\.[0-9a-f]{12}\.json"/);
+    expect(html).toContain(`data-terms="${apiTermsPath(unsafe)}"`);
+    // A deploy that changes any field name changes the URL, so a cached index from the last deploy is never reused.
+    const changed = structuredClone(unsafe);
+    const response = changed.paths["/api/v1"]!.get!.responses["200"] as { content: { "application/json": { schema: { properties: Record<string, unknown> } } } };
+    response.content["application/json"].schema.properties.addedField = { type: "string" };
+    expect(apiTermsPath(changed)).not.toBe(apiTermsPath(unsafe));
+    expect(apiDocsPage(changed)).toContain(`data-terms="${apiTermsPath(changed)}"`);
+    const reference = apiReferencePages(unsafe);
+    const pages = [...reference.values()].join("");
+    expect(pages).toContain("Request body");
+    expect(pages).toContain("Response 200");
+    expect(pages).toContain('<code>dependsOn</code>');
+    expect(pages).toContain("Parameters");
+    expect(pages).not.toContain("<img");
+    for (const [operationId, page] of reference) {
+      expect(html).toContain(`href="/api/reference/${encodeURIComponent(operationId)}"`);
+      expect(page).toContain('class="endpoint-fields"');
+    }
     expect(html).toContain('name="viewport"');
     expect(html).toContain('href="/api/v1/openapi.json"');
     expect(html).toContain('href="/api/docs/ai-guide"');

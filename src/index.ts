@@ -1,4 +1,9 @@
-import { createHttpHandler, createMcpServer } from "@juicebox/mcp/host";
+import { readFile } from "node:fs/promises";
+import { createSafeGateway } from "./safeService.js";
+import { createHttpHandler, createMcpServer, createTools } from "@juicebox/mcp/host";
+import { loadChatConfig } from "./chat/config.js";
+import { createProvider } from "./chat/provider.js";
+import { chatTools } from "./chat/tools.js";
 import type { Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { keepUpstreamConnections } from "./keepAlive.js";
@@ -12,7 +17,6 @@ import { createRpcGateway, dwellirRpcUpstreams } from "./rpc.js";
 import { createCenterMcp } from "./mcp.js";
 import { createCenterServer } from "./server.js";
 import { createRestRuntime } from "./rest/runtime.js";
-import { readRestExecutionConfiguration } from "./rest/executionConfig.js";
 import { Metrics } from "./observability.js";
 import { SponsorshipChain } from "./rest/sponsorship/chain.js";
 import { DEFAULT_SPONSORSHIP_POLICY } from "./rest/sponsorship/constants.js";
@@ -67,6 +71,7 @@ const deploymentVerifier = new RpcDeploymentVerifier(
 );
 const store = new PostgresStore(pool);
 const rpc = createRpcGateway(rpcUpstreams);
+const safe = process.env.SAFE_API_KEY ? createSafeGateway(process.env.SAFE_API_KEY) : undefined;
 const pinning = filebaseRpcToken && pinataJwt
   ? new RedundantIpfsPinning(new FilebaseRpcStorage(filebaseRpcToken), pinataJwt)
   : undefined;
@@ -78,9 +83,8 @@ const mcp = createCenterMcp(store, {
 });
 const metrics = new Metrics();
 const rest = await createRestRuntime({
-  pool, store, services: mcp.services, config: mcp.config, upstreams: rpcUpstreams, rpcSiteLimitPerMinute, metrics,
+  store, services: mcp.services, config: mcp.config, upstreams: rpcUpstreams, rpcSiteLimitPerMinute,
   ...(process.env.REST_PUBLIC_ORIGIN ? { audience: process.env.REST_PUBLIC_ORIGIN } : {}),
-  executionConfiguration: await readRestExecutionConfiguration(process.env),
 });
 let sponsor: (SponsorRuntime & { stop(): Promise<void> }) | undefined;
 if (sponsorSigner) {
@@ -115,7 +119,15 @@ const handler = createHttpHandler(mcp.config, () => createMcpServer(mcp.services
   indexPath: false,
   logger: (message) => console.error(JSON.stringify({ level: "error", service: "mcp", message })),
 });
+// The homepage chat is on only when a model provider is chosen.
+const chatConfig = loadChatConfig(process.env);
+const chatBundle = (name: string) => readFile(new URL(`../.generated/rest/${name}.js`, import.meta.url), "utf8");
+const chat = chatConfig && {
+  config: chatConfig, provider: createProvider(chatConfig), tools: chatTools(createTools(mcp.services)), origin: mcp.config.publicOrigin,
+  page: { boot: await chatBundle("chat-boot"), main: await chatBundle("chat") },
+};
 const app = createApp(store, {
+    ...(chat ? { chat } : {}),
     rest: rest.site,
     deploymentVerifier,
     requestLimitPerMinute: positiveInteger("RATE_LIMIT_PER_MINUTE", 600),
@@ -123,6 +135,9 @@ const app = createApp(store, {
     maxStorageBytesPerClient: positiveInteger("MAX_STORAGE_BYTES_PER_CLIENT", 1_073_741_824),
     mcpMaxIntents: positiveInteger("MCP_MAX_INTENTS", 100_000),
     mcpMaxStorageBytes: positiveInteger("MCP_MAX_STORAGE_BYTES", 10_737_418_240),
+    ...(safe ? { safe } : {}),
+    safeRequestLimitPerMinute: positiveInteger("SAFE_REQUEST_LIMIT_PER_MINUTE", 120),
+    safeSiteLimitPerSecond: positiveInteger("SAFE_SITE_LIMIT_PER_SECOND", 5),
     rpcRequestLimitPerMinute: positiveInteger("RPC_REQUEST_LIMIT_PER_MINUTE", 600),
     rpcSiteLimitPerMinute,
     rpcPublicRequestLimitPerMinute: positiveInteger("RPC_PUBLIC_REQUEST_LIMIT_PER_MINUTE", 120),
@@ -138,7 +153,6 @@ const app = createApp(store, {
   });
 const runtime = createCenterServer(app.fetch, handler, {
   port,
-  ...(rest.site.walletOrigins ? { walletOrigins: rest.site.walletOrigins } : {}),
   shutdownGraceMs: positiveInteger("SHUTDOWN_GRACE_MS", 25_000),
 });
 await runtime.listen();

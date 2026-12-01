@@ -2,6 +2,10 @@
 export { createServices, type Services, type ServiceDependencies } from './app.js';
 export { loadConfig, CHAIN_IDS, type Config } from './config.js';
 export { createMcpServer } from './mcp/server.js';
+export { createTools } from './mcp/tools.js';
+export { type ToolDefinition } from './mcp/tool.js';
+export { runTool, toolJsonSchema, type ToolResult } from './mcp/run.js';
+export { GENERAL_INSTRUCTIONS, TRANSACTION_INSTRUCTIONS } from './mcp/instructions.js';
 export { createHttpHandler, type HttpHandler, type HttpOptions } from './transport/http.js';
 export {
   CenterClient,
@@ -17,6 +21,7 @@ export {
 } from './adapters/http.js';
 export { consumeRequest, withRequestBudget } from './domain/context.js';
 export { DomainError, publicError } from './domain/errors.js';
+export { PAY_QUOTE_FAILED_MESSAGE } from '@bananapus/nana-sdk-core/v6';
 export { jsonSafe, canonicalJson, assertUnambiguousJson } from './domain/json.js';
 export {
   type ChainId,

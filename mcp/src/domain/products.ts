@@ -13,22 +13,26 @@ import {
   hashSchema,
   positiveUintSchema,
   projectSchema,
+  skipSplitsSchema,
+  paySlippageSchema,
   slippageSchema,
   uintSchema,
 } from './schemas.js';
 import {
   accountingContextSchema,
+  requireLimitsOnAcceptedContexts,
   rulesetConfigSchema,
+  rulesetConfigurationsSchema,
   rulesetMetadataSchema,
   splitSchema,
   terminalConfigurationsSchema,
   toRulesetConfig,
+  uint,
 } from './rulesets.js';
 import { DomainError } from './errors.js';
+import { UNITS } from './units.js';
 import type { ProjectRef } from './types.js';
 
-const uint = (bits: number, max = (1n << BigInt(bits)) - 1n) =>
-  uintSchema.refine((value) => BigInt(value) <= max, `Must fit uint${bits} and be at most ${max}.`);
 const nonzero = addressSchema.refine(
   (value) => value !== zeroAddress,
   'A nonzero address is required.',
@@ -42,14 +46,14 @@ const splits = z
   );
 export const tierConfigSchema = z
   .object({
-    price: uint(104),
+    price: uint(104).describe(UNITS.tierPrice),
     initialSupply: uint(32, 999_999_999n).refine((v) => BigInt(v) > 0n),
     votingUnits: uint(32),
     reserveFrequency: uint(16),
     reserveBeneficiary: addressSchema,
     encodedIpfsUri: hashSchema,
     category: uint(24),
-    discountPercent: uint(8, 200n),
+    discountPercent: uint(8, 200n).describe(UNITS.discountPercent),
     flags: z
       .object({
         allowOwnerMint: z.boolean(),
@@ -61,7 +65,7 @@ export const tierConfigSchema = z
         cantBuyWithCredits: z.boolean(),
       })
       .strict(),
-    splitPercent: uint(32, 1_000_000_000n),
+    splitPercent: uint(32, 1_000_000_000n).describe(UNITS.tierSplitPercent),
     splits,
   })
   .strict()
@@ -107,7 +111,7 @@ export const pay721Schema = z
   .object({
     project: projectSchema,
     account: nonzero,
-    token: nonzero,
+    token: nonzero.describe(UNITS.token),
     amount: uintSchema.describe(
       'Fresh payment amount in the token’s smallest units. Use 0 for free tiers or eligible NFT-credit purchases.',
     ),
@@ -116,8 +120,14 @@ export const pay721Schema = z
       .array(uint(16).refine((v) => BigInt(v) > 0n))
       .min(1)
       .max(32),
-    slippageBps: slippageSchema,
+    slippageBps: paySlippageSchema,
+    minReturnedTokens: uintSchema
+      .optional()
+      .describe(
+        'Explicit minimum fungible project tokens for the beneficiary, in 18-decimal base units, replacing the quoted count less slippageBps. Needed when the quote warns that the default minimum sits above the simulated fill (a buyback hook beside the NFT hook). NFT delivery is checked either way.',
+      ),
     allowOverspending: z.boolean().default(false),
+    skipSplits: skipSplitsSchema,
   })
   .strict();
 export const getRevnetSchema = z
@@ -169,13 +179,13 @@ export const revStageSchema = z
           .strict(),
       )
       .max(32),
-    splitPercent: uint(16, 10_000n),
+    splitPercent: uint(16, 10_000n).describe(UNITS.revnetSplitPercent),
     splits,
-    initialIssuance: uint(112),
-    issuanceCutFrequency: uint(32),
-    issuanceCutPercent: uint(32, 1_000_000_000n),
-    cashOutTaxRate: uint(16, 9_999n),
-    extraMetadata: uint(16, 16_383n),
+    initialIssuance: uint(112).describe(UNITS.initialIssuance),
+    issuanceCutFrequency: uint(32).describe(UNITS.issuanceCutFrequency),
+    issuanceCutPercent: uint(32, 1_000_000_000n).describe(UNITS.issuanceCutPercent),
+    cashOutTaxRate: uint(16, 9_999n).describe(UNITS.revnetCashOutTaxRate),
+    extraMetadata: uint(16, 16_383n).describe(UNITS.extraMetadata),
   })
   .strict()
   .refine(
@@ -192,9 +202,11 @@ export const revConfigSchema = z
         salt: hashSchema,
       })
       .strict(),
-    baseCurrency: uint(32).refine((v) => BigInt(v) > 0n),
+    baseCurrency: uint(32)
+      .refine((v) => BigInt(v) > 0n)
+      .describe(UNITS.baseCurrency),
     operator: addressSchema,
-    scopeCashOutsToLocalBalances: z.boolean(),
+    scopeCashOutsToLocalBalances: z.boolean().describe(UNITS.scopeCashOutsToLocalBalances),
     stageConfigurations: z.array(revStageSchema).min(1).max(16),
   })
   .strict()
@@ -211,6 +223,55 @@ export const revConfigSchema = z
         });
     });
   });
+export const suggestRevnetStartSchema = z
+  .object({
+    chainIds: z
+      .array(chainIdSchema)
+      .min(1)
+      .max(8)
+      .refine((v) => new Set(v).size === v.length, 'Chain IDs must be unique.')
+      .describe('Every chain the revnet launches on.'),
+  })
+  .strict();
+
+/** Why revnet rulesets read allowOwnerMinting: true although the revnet cannot change (REVDeployer, REVOwner). */
+export const REVNET_OWNER_MINTING =
+  "REVDeployer sets allowOwnerMinting: true on every revnet ruleset. The owner and data hook is the REVOwner contract, which mints each stage's auto-issuance (jb_prepare_auto_issue) and nothing else. Beyond payments, only REVLoans (loan collateral), the buyback hook and the revnet's suckers may mint. The operator holds no MINT_TOKENS permission and cannot mint project tokens.";
+
+/** Time to sign and land one chain's deploy after its plan expires; the prepare-time warning threshold. */
+export const REVNET_SIGNING_MARGIN_SECONDS = 180;
+
+/** Product choice for comfortable human review across every chain, not a contract fact. */
+export const REVNET_START_LEAD_SECONDS = 3600;
+
+/** One first-stage start for every chain: now + REVNET_START_LEAD_SECONDS, rounded up to the minute. */
+export function suggestedRevnetStart(now: bigint) {
+  const earliest = now + BigInt(REVNET_START_LEAD_SECONDS);
+  return ((earliest + 59n) / 60n) * 60n;
+}
+
+/**
+ * REVDeployer._computeCashOutDelayIfNeeded: a deploy landing after the first stage start
+ * (0 < startsAtOrAfter < block.timestamp) blocks ordinary cash outs and loans until deploy time + CASH_OUT_DELAY.
+ */
+export function revnetStartWarning(
+  start: bigint,
+  now: bigint,
+  planTtlSeconds: number,
+  cashOutDelay: bigint,
+) {
+  const delay = `${cashOutDelay} seconds (${Number(cashOutDelay) / 86_400} days)`;
+  if (start < now)
+    return `The first stage started at ${start}, before this block. Deployed now, this chain blocks ordinary cash outs and loans for ${delay}. That is expected when adding a chain to an existing revnet. For a new revnet, use jb_suggest_revnet_start.`;
+  if (start < now + BigInt(planTtlSeconds + REVNET_SIGNING_MARGIN_SECONDS))
+    return `The first stage starts at ${start}, inside this plan's expiry plus a ${REVNET_SIGNING_MARGIN_SECONDS}-second signing margin. If the deploy lands after ${start}, this chain blocks ordinary cash outs and loans for ${delay}. For one start that works on every chain, call jb_suggest_revnet_start.`;
+}
+
+export const suckerBridgeSchema = z
+  .enum(['ccip', 'native', 'both'])
+  .describe(
+    'ccip links any chain pair. native links Ethereum with one L2 and maps native ETH only. both adds a native sucker where one exists.',
+  );
 export const revSuckerConfigSchema = z
   .object({
     salt: hashSchema,
@@ -246,8 +307,10 @@ export const revTieredConfigSchema = z
         tiersConfig: z
           .object({
             tiers: tiersConfigArraySchema,
-            currency: uint(32).refine((v) => BigInt(v) > 0n),
-            decimals: uint(8, 18n),
+            currency: uint(32)
+              .refine((v) => BigInt(v) > 0n)
+              .describe(UNITS.currency),
+            decimals: uint(8, 18n).describe('Decimals of tier prices.'),
           })
           .strict(),
         flags: z
@@ -278,7 +341,7 @@ export const revAllowedPostSchema = z
     maximumTotalSupply: uint(32).describe(
       '0 means unlimited; actual minted NFT tiers remain subject to the store supply cap.',
     ),
-    maximumSplitPercent: uint(32, 1_000_000_000n),
+    maximumSplitPercent: uint(32, 1_000_000_000n).describe(UNITS.maximumSplitPercent),
     allowedAddresses: z.array(nonzero).max(32),
   })
   .strict()
@@ -293,7 +356,19 @@ export const prepareRevnetDeploySchema = z
     account: nonzero,
     config: revConfigSchema,
     accountingContexts: z.array(accountingContextSchema).min(1).max(16),
-    suckerConfig: revSuckerConfigSchema,
+    chainIds: suggestRevnetStartSchema.shape.chainIds
+      .optional()
+      .describe(
+        'Every chain the revnet launches on, including chainId. Instead of suckerConfig: the sucker registry fills the bridges to the other chains, salted with config.description.salt, mapping native ETH and USDC when accepted.',
+      ),
+    bridge: suckerBridgeSchema
+      .optional()
+      .describe('With chainIds. Default ccip. ' + suckerBridgeSchema.description),
+    suckerConfig: revSuckerConfigSchema
+      .optional()
+      .describe(
+        'Explicit bridges, instead of chainIds. Use { salt, deployerConfigurations: [] } for one chain.',
+      ),
     tiered721Config: revTieredConfigSchema.optional(),
     allowedPosts: z.array(revAllowedPostSchema).max(16).default([]),
   })
@@ -305,7 +380,32 @@ export const prepareRevnetDeploySchema = z
         path: ['allowedPosts'],
         message: 'Allowed posts require the explicit tiered 721 configuration.',
       });
-    if (value.suckerConfig.deployerConfigurations.length && value.suckerConfig.salt === zeroHash)
+    if (!value.chainIds === !value.suckerConfig)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['chainIds'],
+        message:
+          'Pass chainIds (every chain the revnet launches on) to fill the bridges from the registry, or an explicit suckerConfig, not both.',
+      });
+    if (value.chainIds && !value.chainIds.includes(value.chainId))
+      ctx.addIssue({
+        code: 'custom',
+        path: ['chainIds'],
+        message: 'chainIds must include chainId.',
+      });
+    if (value.bridge && !value.chainIds)
+      ctx.addIssue({ code: 'custom', path: ['bridge'], message: 'bridge needs chainIds.' });
+    const crossChain = value.suckerConfig
+      ? value.suckerConfig.deployerConfigurations.length > 0
+      : (value.chainIds?.length ?? 0) > 1;
+    if (crossChain && value.chainIds && value.config.description.salt === zeroHash)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['config', 'description', 'salt'],
+        message:
+          'A nonzero salt is required: with chainIds it also salts the suckers, and the deployer skips them when it is zero.',
+      });
+    if (value.suckerConfig?.deployerConfigurations.length && value.suckerConfig.salt === zeroHash)
       ctx.addIssue({
         code: 'custom',
         path: ['suckerConfig', 'salt'],
@@ -321,13 +421,16 @@ export const prepareRevnetDeploySchema = z
         path: ['accountingContexts'],
         message: 'Accounting tokens must be unique.',
       });
-    if (value.suckerConfig.deployerConfigurations.length)
+    // REVDeployer deploys the launch suckers without bit 2; it gates only later deploySuckersFor calls.
+    // The pinned SDK's buildDeployRevnetTx still refuses a cross-chain stage without it; name that here.
+    if (crossChain)
       value.config.stageConfigurations.forEach((stage, i) => {
         if ((BigInt(stage.extraMetadata) & 4n) === 0n)
           ctx.addIssue({
             code: 'custom',
             path: ['config', 'stageConfigurations', i, 'extraMetadata'],
-            message: 'Every cross-chain stage must permit sucker deployment with metadata bit 2.',
+            message:
+              'Set extraMetadata bit 2 (value 4) on every cross-chain stage. The launch suckers deploy without it, but the SDK refuses to encode a cross-chain revnet without it: during a stage that lacks it the operator cannot add a chain or retry a failed bridge.',
           });
       });
   });
@@ -378,24 +481,45 @@ export const prepare721LaunchSchema = z
     salt: hashSchema,
   })
   .strict()
-  .superRefine((value, ctx) => {
-    const accepted = new Set(
-      value.terminalConfigurations.flatMap((terminal) =>
-        terminal.accountingContextsToAccept.map((context) =>
-          `${terminal.terminal}:${context.token}`.toLowerCase(),
-        ),
+  .superRefine(requireLimitsOnAcceptedContexts);
+export const prepareOmnichainLaunchSchema = z
+  .object({
+    chainIds: z
+      .array(chainIdSchema)
+      .min(2)
+      .max(4)
+      .refine((ids) => new Set(ids).size === ids.length, 'Chain IDs must be unique.')
+      .describe('Every chain the project launches on, all mainnets or all testnets.'),
+    account: nonzero.describe('The one address that signs on every chain.'),
+    owner: nonzero,
+    projectUri: z
+      .string()
+      .max(4096)
+      .describe('Pinned metadata URI (ipfs://<cid>), or empty to set it later.'),
+    rulesetConfigurations: rulesetConfigurationsSchema,
+    terminalConfigurations: terminalConfigurationsSchema,
+    memo: z.string().max(4096).default(''),
+    salt: hashSchema
+      .refine((value) => value !== zeroHash, 'A nonzero salt is required: zero skips suckers.')
+      .describe(
+        'One random salt shared by every chain. Suckers pair only with the same salt and signer.',
       ),
-    );
-    value.rulesetConfigurations.forEach((config, i) =>
-      config.fundAccessLimitGroups.forEach((group, j) => {
-        if (!accepted.has(`${group.terminal}:${group.token}`.toLowerCase()))
-          ctx.addIssue({
-            code: 'custom',
-            path: ['rulesetConfigurations', i, 'fundAccessLimitGroups', j],
-            message: 'Launch limits must reference an explicit accepted terminal/token context.',
-          });
-      }),
-    );
+    bridge: suckerBridgeSchema.default('ccip'),
+    deployTiersHookConfig: deploy721HookSchema
+      .optional()
+      .describe(
+        'NFT tiers collection. Omitted: an empty collection priced in the first baseCurrency.',
+      ),
+    useDataHookForCashOut: z
+      .boolean()
+      .default(false)
+      .describe('Let NFTs cash out for surplus. Needs deployTiersHookConfig.'),
+  })
+  .strict()
+  .superRefine(requireLimitsOnAcceptedContexts)
+  .refine((value) => !value.useDataHookForCashOut || value.deployTiersHookConfig, {
+    path: ['useDataHookForCashOut'],
+    message: 'useDataHookForCashOut needs deployTiersHookConfig.',
   });
 export function toPayHookRuleset(value: z.output<typeof payHookRulesetSchema>) {
   const converted = toRulesetConfig({

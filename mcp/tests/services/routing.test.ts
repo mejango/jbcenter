@@ -16,6 +16,7 @@ import {
   zeroAddress,
   zeroHash,
   type Address,
+  type Hex,
   type PublicClient,
 } from 'viem';
 import { RoutingService, resolveRoutingHooks } from '../../src/services/routing.js';
@@ -33,6 +34,10 @@ const oracle = '0x6666666666666666666666666666666666666666' as const;
 const nft = '0x7777777777777777777777777777777777777777' as const;
 const native = '0x000000000000000000000000000000000000EEEe' as const;
 const buyback = deploymentAddress('JBBuybackHook', 1)!;
+const tokenImplementation = '0x8888888888888888888888888888888888888888' as const;
+/** JBTokens deploys project ERC-20s as EIP-1167 clones of its TOKEN implementation. */
+const cloneCode = (implementation: Address) =>
+  `0x363d3d373d3d3d363d73${implementation.slice(2)}5af43d82803e903d91602b57fd5bf3` as Hex;
 const registry = v6Address('JBBuybackHookRegistry', 1);
 const key = {
   currency0: zeroAddress,
@@ -87,6 +92,9 @@ const pass = Symbol('passthrough');
 function fixture(override: (request: Read) => unknown = () => pass, chainId: ChainId = 1) {
   const reads: Read[] = [];
   const client = {
+    getCode: vi.fn(async ({ address }: { address: Address }) =>
+      address === projectToken ? cloneCode(tokenImplementation) : undefined,
+    ),
     readContract: vi.fn(async (request: Read) => {
       reads.push(request);
       const result = override(request);
@@ -161,6 +169,10 @@ function fixture(override: (request: Read) => unknown = () => pass, chainId: Cha
           return v6Address('JBTokens', 1);
         case 'tokenOf':
           return projectToken;
+        case 'TOKEN':
+          return tokenImplementation;
+        case 'projectIdOf':
+          return 0n;
         case 'primaryTerminalOf':
           return v6Address('JBMultiTerminal', 1);
         case 'extsload':
@@ -215,7 +227,7 @@ describe('routing hook resolution', () => {
     expect(reads.some((read) => read.functionName === 'hookOf')).toBe(false);
   });
 
-  it('resolves Revnet NFTs on pay and buyback plus REVOwner on cash-out', async () => {
+  it('resolves Revnet NFTs on pay and buyback plus REVOwner on cash out', async () => {
     const { snapshot } = fixture();
     const revOwner = v6Address('REVOwner', 1);
     const result = await resolveRoutingHooks(snapshot, project, {
@@ -233,7 +245,7 @@ describe('routing hook resolution', () => {
     expect(result.cashOutHooks).not.toContain(nft);
   });
 
-  it('respects omnichain NFT cash-out precedence over an extra buyback hook', async () => {
+  it('respects omnichain NFT cash out precedence over an extra buyback hook', async () => {
     const { snapshot } = fixture();
     const result = await resolveRoutingHooks(snapshot, project, {
       ...current,

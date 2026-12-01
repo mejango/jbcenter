@@ -1,3 +1,4 @@
+import { SAFE_BODY_LIMIT, SAFE_RESPONSE_HEADERS, SafeBadRequest, SafeUnavailable, type SafeGateway } from "./safeService.js";
 import { bodyLimit } from "hono/body-limit";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
@@ -20,13 +21,11 @@ import {
 } from "./intent.js";
 import { extractMetadata } from "./metadata.js";
 import {
-  HOMEPAGE_CSS,
-  HOMEPAGE_CSS_PATH,
-  HOMEPAGE_HEADERS,
-  HOMEPAGE_HTML,
-  HOMEPAGE_JS_PATH,
+  homepageAssets,
+  homepageHeaders,
+  homepageHtml,
 } from "./homepage.js";
-import { HOMEPAGE_JS } from "./directoryClient.js";
+import { mountAssets } from "./rest/web/assets.js";
 import { Metrics } from "./observability.js";
 import { createIpfsGateway } from "./ipfsGateway.js";
 import type { IpfsDiskCache } from "./ipfsCache.js";
@@ -45,6 +44,7 @@ import {
 import {
   ConflictError,
   StorageLimitError,
+  retryableDeploy,
   type StorageLimits,
   type StorageUsage,
   type Store,
@@ -59,18 +59,20 @@ import {
 } from "./sponsor/policy.js";
 import type { Intent, JbcenterEnv } from "./types.js";
 import { mountRestSite, type RestSite } from "./rest/site.js";
-import { createWalletHostMatcher } from "./walletHosts.js";
-import { llmsIndex } from "./llms.js";
-import { JUICESCAN } from "./journeyGraph.js";
+import { llmsIndex, skillFile } from "./llms.js";
+import { INSPECT_CHAINS, JUICESCAN_URL } from "./directory.js";
+import { mountChat, type ChatRuntime } from "./chat/route.js";
 import { originsForEnvironment } from "./firstParty.js";
 export { originsForEnvironment } from "./firstParty.js";
 
 const MAX_BODY_BYTES = 16_800_000;
+const JUICESCAN_RPC_ORIGIN = new URL(JUICESCAN_URL).origin;
 
 export const ALLOWED_ORIGINS = originsForEnvironment();
 const PIN_WINDOW_SECONDS = 10 * 60;
 const PIN_PER_CALLER = 10;
 const PIN_PER_SITE = 200;
+const PIN_PER_PUBLIC = 50;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const TX_HASH = /^0x[0-9a-f]{64}$/iu;
 /** Both sponsored-deploy refusals reset on a rolling day. */
@@ -86,8 +88,6 @@ class PinFailed extends Error {}
 
 export type AppOptions = {
   rest?: RestSite;
-  /** Reserve credential origins even before their wallet runtime is enabled. */
-  walletOrigins?: readonly string[];
   allowedOrigins?: readonly string[];
   deploymentVerifier?: DeploymentVerifier;
   requestLimitPerMinute?: number;
@@ -103,6 +103,9 @@ export type AppOptions = {
   ipfsCache?: IpfsDiskCache;
   maxMediaBytes?: number;
   rpc?: RpcGateway;
+  safe?: SafeGateway;
+  safeRequestLimitPerMinute?: number;
+  safeSiteLimitPerSecond?: number;
   rpcRequestLimitPerMinute?: number;
   rpcSiteLimitPerMinute?: number;
   /** Keyless RPC from any origin (IPFS-hosted sites like juicescan): per-IP and shared budgets. */
@@ -111,6 +114,8 @@ export type AppOptions = {
   publishPerPublisherPerDay?: number;
   publishPerIpPerHour?: number;
   sponsor?: SponsorRuntime;
+  /** The homepage chat. Absent: chat is off, and `/` is the directory alone. */
+  chat?: ChatRuntime;
 };
 
 function record(value: unknown): Record<string, unknown> {
@@ -237,7 +242,10 @@ function internalCall(c: Context<JbcenterEnv>): boolean {
 }
 
 const pinPath = (path: string) => path.startsWith("/v1/pins/");
+const safePath = (path: string) => path.startsWith("/v1/safe/");
 const rpcPath = (path: string) => path.startsWith("/v1/rpc/");
+/** Metadata and image pins are open to any origin under IP budgets; large media stays first-party. */
+const publicPinPath = (path: string) => path === "/v1/pins/json" || path === "/v1/pins/file";
 function callerIp(c: Context): string {
   return (
     c.req.header("x-real-ip") ??
@@ -420,6 +428,12 @@ export function createApp(
     if (error instanceof PinFailed) {
       return c.json({ error: { code: "pin_failed", message: error.message } }, 502);
     }
+    if (error instanceof SafeBadRequest) {
+      return c.json({ error_msg: error.message }, 400);
+    }
+    if (error instanceof SafeUnavailable) {
+      return c.json({ error_msg: error.message }, 502);
+    }
     if (error instanceof RpcBadRequest) {
       return c.json({ error: { code: "rpc_bad_request", message: error.message } }, 400);
     }
@@ -446,24 +460,14 @@ export function createApp(
     await next();
   });
 
-  const walletOrigins = [...(options.rest?.walletOrigins ?? []), ...(options.walletOrigins ?? [])];
-  const walletHost = createWalletHostMatcher(walletOrigins);
-  // DNS may be attached before the wallet runtime is activated. Reserve its credential
-  // origin even then: legacy Accounts and IPFS must never execute on this host.
-  app.use('*', async (c, next) => {
-    if (!options.rest?.wallet && (walletHost(new URL(c.req.url).host) || walletHost(c.req.header('Host')))) {
-      return c.text('Juicebox wallet setup is in progress. Please try again later.', 503, {
-        'Cache-Control': 'no-store', 'Retry-After': '60', 'Referrer-Policy': 'no-referrer',
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-      });
-    }
-    await next();
-  });
+  if (options.rest) mountRestSite(app, options.rest);
 
-  if (options.rest) mountRestSite(app, { ...options.rest, walletOrigins });
-
-  app.get("/", (c) => c.html(HOMEPAGE_HTML, 200, HOMEPAGE_HEADERS));
+  // Agents that ask for markdown get the same directory as text.
+  const home = { html: homepageHtml(options.chat?.page), headers: homepageHeaders(options.chat?.page) };
+  app.get("/", (c) => c.req.header("Accept")?.includes("text/markdown")
+    ? c.text(llmsIndex(options.rest?.audience), 200, { ...home.headers, "Content-Type": "text/markdown; charset=utf-8" })
+    : c.html(home.html, 200, home.headers));
+  mountChat(app, { ...(options.chat ? { chat: options.chat } : {}), store, metrics, callerIp });
   app.get("/favicon.svg", (c) => c.body(FAVICON_SVG, 200, {
     "Content-Type": "image/svg+xml; charset=utf-8",
     "Cache-Control": "public, max-age=300",
@@ -473,26 +477,24 @@ export function createApp(
     "Cache-Control": "public, max-age=300",
     "X-Content-Type-Options": "nosniff",
   }));
+  app.get("/skill.md", (c) => c.text(skillFile(options.rest?.audience), 200, {
+    "Content-Type": "text/markdown; charset=utf-8",
+    "Cache-Control": "public, max-age=300",
+    "X-Content-Type-Options": "nosniff",
+  }));
   // Stable cross-site links follow the same reviewed deployment as the directory.
   app.get("/inspect/:chain/:project", (c) => {
     const chain = c.req.param("chain");
     const project = c.req.param("project");
-    if (!["eth", "op", "base", "arb", "sep", "opsep", "basesep", "arbsep"].includes(chain)
+    if (!Object.values(INSPECT_CHAINS).some(({ slug }) => slug === chain)
       || !/^[1-9]\d{0,15}$/.test(project)
       || !Number.isSafeInteger(Number(project))) {
       return c.text("Use a supported chain slug and a positive safe-integer project ID.", 400);
     }
     c.header("Cache-Control", "public, max-age=300");
-    return c.redirect(`${JUICESCAN}#${chain}:${project}`, 302);
+    return c.redirect(`${JUICESCAN_URL}#${chain}:${project}`, 302);
   });
-  app.get(HOMEPAGE_CSS_PATH, (c) => c.body(HOMEPAGE_CSS, 200, {
-    ...HOMEPAGE_HEADERS,
-    "Content-Type": "text/css; charset=UTF-8",
-  }));
-  app.get(HOMEPAGE_JS_PATH, (c) => c.body(HOMEPAGE_JS, 200, {
-    ...HOMEPAGE_HEADERS,
-    "Content-Type": "application/javascript; charset=UTF-8",
-  }));
+  mountAssets(app, "", homepageAssets(options.chat?.page));
 
   app.get("/healthz", (c) => c.json({ ok: true }));
 
@@ -526,10 +528,12 @@ export function createApp(
     }
     const origin = c.req.header("origin");
     const trustedOrigin = origin && allowedOrigins.some((allowed) => allowed === origin);
-    if (!trustedOrigin) {
-      // The read-only RPC gateway is open to any origin — sites served from IPFS have no stable
-      // origin to allowlist — under its own tighter budgets, keyed by IP.
-      if (rpcPath(c.req.path)) {
+    // Only the currently published explorer gets the browser RPC budget, not write or wallet trust.
+    const publishedExplorerRpc = rpcPath(c.req.path) && origin === JUICESCAN_RPC_ORIGIN;
+    if (!trustedOrigin && !publishedExplorerRpc) {
+      // The read-only RPC gateway and small pins are open to any origin (sites served from IPFS
+      // have no stable origin to allowlist) under their own tighter budgets, keyed by IP.
+      if (rpcPath(c.req.path) || publicPinPath(c.req.path)) {
         c.set("client", `public:${callerIp(c)}`);
         await next();
         return;
@@ -548,11 +552,12 @@ export function createApp(
       origin: (origin, c) =>
         allowedOrigins.some((allowed) => allowed === origin)
           ? origin
-          : rpcPath(c.req.path)
+          : rpcPath(c.req.path) || publicPinPath(c.req.path)
             ? "*"
             : null,
       allowHeaders: ["Authorization", "Content-Type"],
       allowMethods: ["GET", "POST", "OPTIONS"],
+      exposeHeaders: [...SAFE_RESPONSE_HEADERS],
       maxAge: 86_400,
     }),
   );
@@ -587,11 +592,18 @@ export function createApp(
         c.json({ error: { code: "body_too_large", message: "Request body is too large" } }, 413),
     }),
   );
+  app.use("/v1/safe/*", bodyLimit({
+    maxSize: SAFE_BODY_LIMIT,
+    onError: (c) => c.json({ error_msg: "Safe service request body is too large" }, 413),
+  }));
   app.use("/v1/*", async (c, next) => {
+    const safe = safePath(c.req.path);
     const pin = pinPath(c.req.path);
     const rpc = rpcPath(c.req.path);
     const publicRpc = rpc && c.get("client").startsWith("public:");
-    const limit = pin
+    const limit = safe
+      ? (options.safeRequestLimitPerMinute ?? 120)
+      : pin
       ? PIN_PER_CALLER
       : publicRpc
         ? (options.rpcPublicRequestLimitPerMinute ?? 120)
@@ -600,7 +612,7 @@ export function createApp(
           : (options.requestLimitPerMinute ?? 600);
     const client = c.get("client");
     const windowSeconds = pin ? PIN_WINDOW_SECONDS : 60;
-    const result = await store.consumeRequest(pin ? `pin:${client}` : rpc ? `rpc:${client}` : client, limit, windowSeconds);
+    const result = await store.consumeRequest(safe ? `safe:${client}` : pin ? `pin:${client}` : rpc ? `rpc:${client}` : client, limit, windowSeconds);
     c.header("X-RateLimit-Limit", String(limit));
     c.header("X-RateLimit-Remaining", String(result.remaining));
     if (!result.allowed) {
@@ -610,8 +622,21 @@ export function createApp(
         429,
       );
     }
+    if (safe) {
+      const site = await store.consumeRequest("safe:site", options.safeSiteLimitPerSecond ?? 5, 1);
+      if (!site.allowed) {
+        c.header("Retry-After", "1");
+        return c.json({ error_msg: "The shared Safe request budget is spent" }, 429);
+      }
+    }
     if (pin) {
-      const site = await store.consumeRequest("pin:site", PIN_PER_SITE, PIN_WINDOW_SECONDS);
+      // Public pins spend their own shared budget so they can never starve the trusted sites.
+      const publicPin = client.startsWith("public:");
+      const site = await store.consumeRequest(
+        publicPin ? "pin:public" : "pin:site",
+        publicPin ? PIN_PER_PUBLIC : PIN_PER_SITE,
+        PIN_WINDOW_SECONDS,
+      );
       if (!site.allowed) {
         c.header("Retry-After", String(PIN_WINDOW_SECONDS));
         return c.json(
@@ -638,6 +663,11 @@ export function createApp(
       }
     }
     await next();
+  });
+
+  app.on(["GET", "POST"], "/v1/safe/*", async (c) => {
+    if (!options.safe) return c.json({ error_msg: "Safe transaction service is not configured" }, 503);
+    return options.safe.request(c.req.raw);
   });
 
   app.post("/v1/rpc/:chainId", async (c) => {
@@ -924,11 +954,11 @@ export function createApp(
     if (!selected.length) throw new BadRequest("intent has no sponsored chain left to deploy");
     if (!sponsorFamily(selected)) throw new BadRequest("intent chains are not sponsorable");
     const queued = intent.deploys.filter((deploy) => selected.includes(deploy.chainId));
-    // A named chain that failed is asked for again, so its row counts as absent and the retry is
-    // reserved, budgeted and rated like a first request. An unnamed one keeps its failure.
+    // A named chain whose row is retryable is asked for again, so its row counts as absent and the
+    // retry is reserved, budgeted and rated like a first request. An unnamed one keeps its failure.
     const retryable = (chainId: number) =>
       requested !== undefined &&
-      intent.deploys.some((deploy) => deploy.chainId === chainId && deploy.status === "failed");
+      intent.deploys.some((deploy) => deploy.chainId === chainId && retryableDeploy(deploy));
     const fresh = selected.filter(
       (chainId) =>
         !intent.deploys.some((deploy) => deploy.chainId === chainId) || retryable(chainId),

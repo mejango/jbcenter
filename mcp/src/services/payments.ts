@@ -4,16 +4,23 @@ import {
   jbDirectoryAbi,
   jbMultiTerminalAbi,
   jbOmnichainDeployerAbi,
+  jbTokensAbi,
   revOwnerAbi,
 } from '@bananapus/nana-sdk-core';
 import {
+  build721PayMetadata,
   buildPayTx,
   getCurrentRuleset,
+  PAY_MAX_SLIPPAGE_BPS,
+  PAY_QUOTE_FAILED_MESSAGE,
+  PaySwapQuoteFailedError,
   prepareHookAwareCashOut,
-  previewPay,
+  prepareUserPay,
   resolvePaymentTerminal,
   slippageFloor,
   v6Address,
+  type PreparedUserPay,
+  type UserPayTiers,
 } from '@bananapus/nana-sdk-core/v6';
 import {
   decodeAbiParameters,
@@ -28,7 +35,13 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
-import { DomainError } from '../domain/errors.js';
+import {
+  DomainError,
+  publicError,
+  publicPayError,
+  revertOf,
+  type PayFailureView,
+} from '../domain/errors.js';
 import { jsonSafe } from '../domain/json.js';
 import { verify721Hook } from '../domain/products.js';
 import { resolveRouterTerminal } from '../domain/routing.js';
@@ -41,6 +54,7 @@ import type {
   RpcProvider,
   RpcSnapshot,
   BlockEvidence,
+  Observation,
 } from '../domain/types.js';
 
 export interface PayInput {
@@ -53,7 +67,14 @@ export interface PayInput {
   amount: string;
   beneficiary: Address;
   slippageBps?: number;
+  /** Explicit beneficiary minimum in 18-decimal base units; replaces the slippage-derived one. */
+  minReturnedTokens?: string;
   metadata?: Hex;
+  /** NFT tiers to buy. The pay metadata carries them, with the buyback entry when skipSplits applies. */
+  tiers?: UserPayTiers;
+  /** Buyback 1.4: deliver pool-bought tokens to the beneficiary without the reserved split.
+   * Unset means on wherever the project's hook is 1.4 and no metadata was given. */
+  skipSplits?: boolean;
 }
 
 export interface CashOutInput {
@@ -84,11 +105,14 @@ type PaymentTerminal = Awaited<ReturnType<PaymentService['paymentTerminal']>>;
 type RulesetContext = Awaited<ReturnType<typeof getCurrentRuleset>> & {
   controller: Address;
   buybackHook: Address;
+  /** The registry rekeys its pay entry to buybackHook; a direct hook reads only its own. */
+  buybackViaRegistry: boolean;
   revOwner: Address | undefined;
   tieredHook: Address | undefined;
 };
 
-const feelessAbi = parseAbi([
+// The SDK does not export JBFeelessAddresses; this is its exact v6 read, shared with extensions.ts.
+export const feelessAbi = parseAbi([
   'function isFeelessFor(address addr, uint256 projectId, address caller) view returns (bool)',
 ]);
 // This exact V6 tuple is emitted by canonical JBBuybackHook.beforePayRecordedWith.
@@ -102,9 +126,79 @@ const buybackPaySpecParameters = parseAbiParameters(
 // keccak256 0x228c41a61a032067c67e79cba946dd21f9fe5e039307456376318a0a464b485e
 // matches the deployment's compiler metadata. This generation has no skipSplits word.
 const buyback111 = '0x77bee1ad2ac0ace98a9b5b58d75685c8b4d94948' as Address;
+// Buyback 1.4 (nana-buyback-hook-v6 da85b70) and 2.0, the rollout catalog's current generation on every
+// chain, read the skipSplits pay word, so they are recognized positively: 1.0 (0xc7c8...b566) decodes two
+// words and ignores a third, and 1.1.1 has none. 2.0's pay spec is 1.4's plus a trailing
+// floorCoversSettlement word.
+const buyback14 = '0xb222da5a71e8fb89a5a38b7c920eab5dfbc74b91' as Address;
+const buyback20 = '0x80717f09461a3fb08364fe8c5259220f7d06e0af' as Address;
+const buybackVersions: Record<string, string> = {
+  [buyback20]: '2.0',
+  [buyback14]: '1.4',
+  [buyback111]: '1.1.1',
+  '0xc7c8334b09e43a38c20b43cf0f824e074280b566': '1.0',
+};
 const buyback111PaySpecParameters = parseAbiParameters(
   'bool projectTokenIs0, uint256 amountToMintWith, uint256 minimumSwapAmountOut, bool hasUserSpecifiedQuote, address controller, uint256 tokenCountWithoutHook, uint256 weightRatio, uint256 amountToSwapWith, int24 twapTick, uint128 twapLiquidity, bytes32 poolId, uint256 minimumBeneficiaryTokenCount, uint256 minimumReservedTokenCount, uint256 rawSwapQuote, bool oracleUnseeded',
 );
+
+/**
+ * How a payment is prepared. The SDK's prepareUserPay owns the metadata, preview and default minimum
+ * wherever it can key the quote: through the registry (which rekeys its entry to the project's hook,
+ * any generation) and on buyback 1.4 called directly or behind the omnichain deployer (keyed to the
+ * hook). Caller metadata, no buyback hook, and an older hook called directly keep this service's
+ * own path. Unset skipSplits defaults to on where the hook is 1.4 and the caller gave no metadata;
+ * an explicit true is refused where it cannot apply.
+ */
+function payChoice(
+  input: PayInput,
+  context: { buybackHook: Address; buybackViaRegistry: boolean },
+) {
+  const { buybackHook, buybackViaRegistry } = context;
+  // null, not undefined: plan summaries are JSON data, and unset is a choice the quote reports.
+  const requested = input.skipSplits ?? null;
+  const own = (reason: string) => ({ requested, send: false, sdk: false, reason });
+  // send: the skip word on buyback 1.4 is true. Older hooks get the SDK's default bytes, which they ignore.
+  const viaSdk = (send: boolean, reason: string) => ({ requested, send, sdk: true, reason });
+  if (input.metadata !== undefined) {
+    if (requested)
+      throw new DomainError(
+        'SKIP_SPLITS_WITH_METADATA',
+        'skipSplits builds the buyback pay metadata itself, so it cannot be combined with metadata. Drop one; to send both, encode the buyback entry (amountToSwapWith, minimumSwapAmountOut, skipSplits) into metadata yourself.',
+      );
+    return own('Off: the caller gave its own metadata.');
+  }
+  if (same(buybackHook, zeroAddress)) {
+    if (requested)
+      throw new DomainError(
+        'SKIP_SPLITS_WITHOUT_BUYBACK',
+        'skipSplits needs a buyback hook, and this project has none for payments at the quoted block. Pay without skipSplits.',
+      );
+    return own('Off: the project has no buyback hook.');
+  }
+  const version = buybackVersions[buybackHook.toLowerCase()];
+  const is14 = readsSkipSplits(buybackHook);
+  if (!is14 && requested)
+    throw new DomainError(
+      'SKIP_SPLITS_UNSUPPORTED_BUYBACK',
+      `skipSplits needs buyback hook 2.0 (${buyback20}) or 1.4 (${buyback14}), the only versions that read the skipSplits word. This project uses ${version ? `buyback hook ${version}` : `${buybackHook}, which is not a recognized 2.0 or 1.4 deployment`}. Pay without skipSplits.`,
+      { details: { buybackHook, version: version ?? 'unrecognized' } },
+    );
+  const off = is14
+    ? "skipSplits false: the payment honors the project's reserved split."
+    : `Off: buyback hook ${version ?? buybackHook} does not read skipSplits, so the payment honors the reserved split.`;
+  if (is14) return viaSdk(requested !== false, off);
+  return buybackViaRegistry ? viaSdk(false, off) : own(off);
+}
+
+// prepareUserPay's refusal text in nana-sdk-core (v6/pay.ts); the SDK exports no error type for it.
+const SDK_UNREADABLE_SWAP =
+  "The project's buyback hook swaps with an unknown specification, so no safe minimum can be set.";
+
+/** Buyback 2.0 or 1.4: the generations that read the skipSplits word. */
+function readsSkipSplits(hook: Address): boolean {
+  return same(hook, buyback20) || same(hook, buyback14);
+}
 
 function same(a: Address, b: Address): boolean {
   return a.toLowerCase() === b.toLowerCase();
@@ -125,9 +219,12 @@ function uint(value: string, name: string, positive = true): bigint {
   }
   return result;
 }
-function bps(value = 100): bigint {
-  if (!Number.isInteger(value) || value < 0 || value > 1000) {
-    throw new DomainError('INVALID_SLIPPAGE', 'Slippage must be between 0 and 1000 basis points.');
+function bps(value = 100, max = 1000): bigint {
+  if (!Number.isInteger(value) || value < 0 || value > max) {
+    throw new DomainError(
+      'INVALID_SLIPPAGE',
+      `Slippage must be between 0 and ${max} basis points.`,
+    );
   }
   return BigInt(value);
 }
@@ -152,7 +249,8 @@ function asAccount(
   });
 }
 
-function call(
+/** One plan step, its calldata decoded back from the same bytes. */
+export function call(
   chainId: ChainId,
   address: Address,
   abi: Abi,
@@ -176,9 +274,43 @@ function call(
 }
 
 /**
+ * Approve `spender` for exactly `amount` when the allowance is short, resetting a nonzero allowance to zero
+ * first (USDT-style tokens revert on a nonzero-to-nonzero approval). Each call depends on the one before it.
+ */
+export function pushExactApproval(
+  calls: PreparedCall[],
+  chainId: ChainId,
+  token: Address,
+  spender: Address,
+  allowance: bigint,
+  amount: bigint,
+  label: string,
+): void {
+  if (allowance >= amount) return;
+  const after = () => (calls.length ? [calls.length - 1] : []);
+  if (allowance > 0n)
+    calls.push(
+      call(
+        chainId,
+        token,
+        erc20Abi,
+        'approve',
+        [spender, 0n],
+        'Reset the existing insufficient token allowance',
+        0n,
+        after(),
+      ),
+    );
+  calls.push(call(chainId, token, erc20Abi, 'approve', [spender, amount], label, 0n, after()));
+}
+
+/**
  * Financial quote and calldata boundary. RPC failures propagate as unavailable;
  * no price, allowance, fee flag, or failed preview is replaced by a zero.
  */
+const NOTHING_PAYABLE =
+  'Nothing to pay out: this payout simulates to zero. Either this cycle has no payout limit left for this terminal, token and currency, or a cross-currency amount rounds below one base unit of the accounting token (raise amount). jb_prepare_payout refuses it.';
+
 /** A project's payment route (controller, ruleset, hooks, terminal) is kept this long. Payments to
  * one project arrive minutes apart, every quote is still previewed live and the route is re-read on a
  * ruleset change; a terminal or hook swap inside this window only makes the plan's own simulation fail. */
@@ -252,8 +384,8 @@ export class PaymentService {
     return reading;
   }
 
-  async quotePay(input: PayInput) {
-    return (await this.pay(input)).quote;
+  async quotePay(input: PayInput, at?: BlockEvidence) {
+    return (await this.pay(input, undefined, at)).quote;
   }
 
   async preparePay(input: PayInput, at?: BlockEvidence): Promise<PlanDraft> {
@@ -261,21 +393,28 @@ export class PaymentService {
   }
 
   /** Internal NFT composition: a zero payment still requires the verified active tiers hook.
-   * The product service additionally checks tier minting, credits and overspending. */
-  async prepareNftPay(input: PayInput, verifiedHook: Address): Promise<PlanDraft> {
-    return this.preparePayment(input, verifiedHook);
+   * The product service additionally checks tier minting, credits and overspending. A quote
+   * (`quoteOnly`) keeps a minimum refusal as its warning so the cart review still returns. */
+  async prepareNftPay(
+    input: PayInput,
+    verifiedHook: Address,
+    quoteOnly = false,
+  ): Promise<PlanDraft> {
+    return this.preparePayment(input, verifiedHook, undefined, quoteOnly);
   }
 
   private async preparePayment(
     input: PayInput,
     verifiedNftHook?: Address,
     at?: BlockEvidence,
+    quoteOnly = false,
   ): Promise<PlanDraft> {
     // The allowance depends only on the terminal: read beside the preview, not after it.
     const {
       quote,
       transaction,
       beside: allowance = 0n,
+      refusal,
     } = await this.pay(
       input,
       (client, terminal) =>
@@ -290,36 +429,18 @@ export class PaymentService {
       at,
       verifiedNftHook,
     );
+    if (refusal && !quoteOnly) throw refusal;
     const calls: PreparedCall[] = [];
-    if (!isNative(input.token) && quote.payment.amount !== '0') {
-      const amount = BigInt(quote.payment.amount);
-      if (allowance < amount) {
-        if (allowance > 0n) {
-          calls.push(
-            call(
-              input.project.chainId,
-              input.token,
-              erc20Abi,
-              'approve',
-              [transaction.address, 0n],
-              'Reset the existing insufficient token allowance',
-            ),
-          );
-        }
-        calls.push(
-          call(
-            input.project.chainId,
-            input.token,
-            erc20Abi,
-            'approve',
-            [transaction.address, amount],
-            'Approve exactly this payment amount',
-            0n,
-            calls.length ? [calls.length - 1] : [],
-          ),
-        );
-      }
-    }
+    if (!isNative(input.token) && quote.payment.amount !== '0')
+      pushExactApproval(
+        calls,
+        input.project.chainId,
+        input.token,
+        transaction.address,
+        allowance,
+        BigInt(quote.payment.amount),
+        'Approve exactly this payment amount',
+      );
     calls.push(
       call(
         input.project.chainId,
@@ -343,7 +464,7 @@ export class PaymentService {
         ...quote.warnings,
         ...(calls.length > 1
           ? [
-              'Confirm each approval and verify its resulting allowance before simulating the dependent step. The payment has not been simulated with artificial balances or allowances.',
+              'The payment has not been simulated with artificial balances or allowances. Check it before signing with jb_simulate_plan chained: true, or confirm each approval first.',
             ]
           : []),
       ],
@@ -355,11 +476,30 @@ export class PaymentService {
   }
 
   async prepareCashOut(input: CashOutInput & { account: Address }): Promise<PlanDraft> {
-    const { quote, prepared } = await this.cashOut(input);
+    const { quote, prepared, client } = await this.cashOut(input);
+    // Credits plus claimed ERC-20 tokens: what the controller can burn from the holder.
+    const balance = await client.readContract({
+      address: v6Address('JBTokens', input.project.chainId),
+      abi: jbTokensAbi,
+      functionName: 'totalBalanceOf',
+      args: [input.holder, BigInt(input.project.projectId)],
+    });
+    if (balance < BigInt(quote.cashOutCount))
+      throw new DomainError(
+        'INSUFFICIENT_PROJECT_TOKENS',
+        `The holder has ${balance} project tokens (18 decimals) on this chain and the cash out needs ${quote.cashOutCount}. Lower cashOutCount or use another holder.`,
+        {
+          details: {
+            holder: input.holder,
+            balance: balance.toString(),
+            cashOutCount: quote.cashOutCount,
+          },
+        },
+      );
     if (prepared.route.expectedReturn === 0n || prepared.route.minimumReturn === 0n) {
       throw new DomainError(
         'NOTHING_TO_RECLAIM',
-        'The verified cash-out quote returns zero; no token-burning transaction was prepared.',
+        'The verified cash out quote returns zero; no token-burning transaction was prepared.',
       );
     }
     const tx = prepared.transaction;
@@ -389,12 +529,7 @@ export class PaymentService {
 
   async preparePayout(input: PayoutInput): Promise<PlanDraft> {
     const { quote, transaction } = await this.payout(input);
-    if (quote.grossAmountRecorded === '0') {
-      throw new DomainError(
-        'NOTHING_TO_PAY_OUT',
-        'The verified payout simulation records zero; no payout transaction was prepared.',
-      );
-    }
+    if (!quote.payable) throw new DomainError('NOTHING_TO_PAY_OUT', NOTHING_PAYABLE);
     return {
       operation: 'payout',
       account: input.account,
@@ -435,6 +570,7 @@ export class PaymentService {
         'The project has no active ruleset at the quoted block.',
       );
     let buybackHook: Address = zeroAddress;
+    let buybackViaRegistry = false;
     let revOwner: Address | undefined;
     let tieredHook: Address | undefined;
     const enabled =
@@ -488,6 +624,7 @@ export class PaymentService {
           if (tiered !== undefined && !same(tiered, zeroAddress)) await verifyTiered(tiered);
         }
         buybackHook = resolved;
+        buybackViaRegistry = true;
         if (
           !same(buybackHook, zeroAddress) &&
           !knownBuybacks.some((address) => same(buybackHook, address))
@@ -518,8 +655,8 @@ export class PaymentService {
         ]);
         const hasTiered = !same(tiered, zeroAddress) && (operation === 'pay' || usesTieredCashOut);
         if (hasTiered) await verifyTiered(tiered);
-        // The canonical wrapper deliberately skips extra cash-out hooks when
-        // the NFT hook supplies the cash-out weight. Mirror that composition;
+        // The canonical wrapper deliberately skips extra cash out hooks when
+        // the NFT hook supplies the cash out weight. Mirror that composition;
         // do not treat an inactive custom extra hook as part of this route.
         const usesExtra =
           operation === 'pay'
@@ -548,7 +685,7 @@ export class PaymentService {
       }
     };
     if (enabled) await inspectHook(current.metadata.dataHook);
-    return { ...current, controller, buybackHook, revOwner, tieredHook };
+    return { ...current, controller, buybackHook, buybackViaRegistry, revOwner, tieredHook };
   }
 
   private async paymentTerminal(client: PublicClient, project: ProjectRef, token: Address) {
@@ -631,7 +768,7 @@ export class PaymentService {
     const terminal = requested ?? canonical;
     if (!same(terminal, canonical))
       unsupported(
-        'Cash-out and payout preparation currently require the canonical V6 multi-terminal.',
+        'Cash out and payout preparation currently require the canonical V6 multi-terminal.',
       );
     const registered = await client.readContract({
       address: v6Address('JBDirectory', project.chainId),
@@ -642,7 +779,7 @@ export class PaymentService {
     if (!registered)
       throw new DomainError(
         'TERMINAL_NOT_REGISTERED',
-        'The requested treasury terminal is not registered for this project at the quoted block.',
+        'The requested terminal is not registered for this project at the quoted block.',
       );
     const accounting = await client.readContract({
       address: terminal,
@@ -653,28 +790,27 @@ export class PaymentService {
     if (!same(accounting.token, token) || same(accounting.token, zeroAddress)) {
       throw new DomainError(
         'TOKEN_NOT_ACCEPTED',
-        'The selected treasury terminal has no accounting context for this token.',
+        'The selected terminal has no accounting context for this token.',
       );
     }
     return { terminal, accounting };
   }
 
-  private previewFor(
+  /** The terminal's own counts. The SDK's previewPay folds the buyback spec in; this service decodes it itself. */
+  private async previewFor(
     client: PublicClient,
     input: PayInput,
     terminal: Address,
     amount: bigint,
     metadata: Hex,
   ) {
-    return previewPay(client, {
-      chainId: input.project.chainId,
-      terminal,
-      projectId: BigInt(input.project.projectId),
-      token: input.token,
-      amount,
-      beneficiary: input.beneficiary,
-      metadata,
+    const [, beneficiaryTokenCount, reservedTokenCount] = await client.readContract({
+      address: terminal,
+      abi: jbMultiTerminalAbi,
+      functionName: 'previewPayFor',
+      args: [BigInt(input.project.projectId), input.token, amount, input.beneficiary, metadata],
     });
+    return { beneficiaryTokenCount, reservedTokenCount };
   }
   /** `beside` reads alongside the preview whatever else the plan needs from the resolved terminal. */
   private async pay<T = undefined>(
@@ -690,7 +826,11 @@ export class PaymentService {
       throw new DomainError('INVALID_MEMO', 'Payment memo must be at most 256 UTF-8 bytes.');
     }
     const amount = uint(input.amount, 'amount', verifiedNftHook === undefined);
-    const slippage = bps(input.slippageBps);
+    const slippage = bps(input.slippageBps, Number(PAY_MAX_SLIPPAGE_BPS));
+    const explicitMinimum =
+      input.minReturnedTokens === undefined
+        ? undefined
+        : uint(input.minReturnedTokens, 'minReturnedTokens', false);
     const requested = Date.now();
     // A head the caller read moments ago pins the quote without another read of it.
     const snapshot =
@@ -701,16 +841,57 @@ export class PaymentService {
     const client = asAccount(snapshot.client, input.account, (request, result) => {
       if (request.functionName === 'previewPayFor' && Array.isArray(result)) fullPreview = result;
     });
-    const metadata = input.metadata ?? '0x';
     const started = Date.now();
     let route = await this.payRoute(client, snapshot.evidence, input.project, input.token);
     const routed = Date.now();
+    let choice = payChoice(input, route.context);
+    const ownMetadata = input.tiers
+      ? build721PayMetadata({
+          metadataIdTarget: input.tiers.metadataIdTarget,
+          tierIdsToMint: input.tiers.tierIdsToMint,
+          allowOverspending: input.tiers.allowOverspending ?? false,
+        })
+      : (input.metadata ?? '0x');
+    // Where the SDK's prepareUserPay applies it owns the metadata, preview and default minimum. The
+    // terminal preview of the exact metadata it returns is then read for this service's own checks.
+    const previewed = async (terminal: Address) => {
+      let prepared: PreparedUserPay | undefined;
+      if (choice.sdk)
+        prepared = await prepareUserPay(client, {
+          chainId: input.project.chainId,
+          terminal,
+          projectId: BigInt(input.project.projectId),
+          token: input.token,
+          amount,
+          beneficiary: input.beneficiary,
+          slippageBps: slippage,
+          ...(readsSkipSplits(route.context.buybackHook) ? { skipSplits: choice.send } : {}),
+          ...(input.tiers ? { tiers: input.tiers } : {}),
+        }).catch((error: unknown) => {
+          if (error instanceof PaySwapQuoteFailedError)
+            throw new DomainError(error.code, error.message, { retryable: true });
+          // Only the SDK's own refusal, a plain Error with its exact text, means an unreadable spec.
+          // Anything else (a revert, an RPC failure) keeps its type for publicError to sanitize.
+          if (
+            error instanceof Error &&
+            error.constructor === Error &&
+            error.message === SDK_UNREADABLE_SWAP
+          )
+            unsupported(
+              "The project's buyback hook swaps with a specification this service cannot read, so no safe minimum can be set.",
+            );
+          throw error;
+        });
+      const metadata = prepared?.metadata ?? ownMetadata;
+      return {
+        prepared,
+        metadata,
+        preview: await this.previewFor(client, input, terminal, amount, metadata),
+      };
+    };
     const alongside = (terminal: Address) =>
-      Promise.all([
-        this.previewFor(client, input, terminal, amount, metadata),
-        beside?.(client, terminal),
-      ]);
-    let [preview, extra] = await alongside(route.terminal.address);
+      Promise.all([previewed(terminal), beside?.(client, terminal)]);
+    let [{ prepared, metadata, preview }, extra] = await alongside(route.terminal.address);
     // Where a quote's time goes, for the production log; the request line only has the total.
     console.info(
       JSON.stringify({
@@ -732,7 +913,8 @@ export class PaymentService {
       // The kept context is behind the chain (a new ruleset): read it again, once.
       this.recentProjects.delete(route.key);
       route = await this.payRoute(client, snapshot.evidence, input.project, input.token);
-      [preview, extra] = await alongside(route.terminal.address);
+      choice = payChoice(input, route.context);
+      [{ prepared, metadata, preview }, extra] = await alongside(route.terminal.address);
     }
     const { context, terminal } = route;
     if (!fullPreview || !Array.isArray(fullPreview[3]))
@@ -761,9 +943,16 @@ export class PaymentService {
     let reservedTokenCount = preview.reservedTokenCount;
     let quoteBasis: 'terminal-issuance-preview' | 'buyback-hook-indicative-output' =
       'terminal-issuance-preview';
+    let buybackVersion: '2.0' | '1.4' | '1.1.1' | undefined;
+    let skippedSplits = false;
+    // A nonzero minimumSwapAmountOut in the sent metadata: prepareUserPay's pool-quote floor or the
+    // caller's own. The hook enforces it on the swap, apart from the terminal's minReturnedTokens.
+    let hookMinimum: bigint | undefined;
+    const whose = input.metadata === undefined ? "prepareUserPay's" : "the caller's";
+    let hookBehavior = '';
     const warnings = [
       'This quote follows the project terminal route. Direct market acquisition has not been compared, so this is not a best-price claim.',
-      'A terminal payment can route funds into a buyback pool or hooks. The full payment is not necessarily retained in the treasury.',
+      'A terminal payment can route funds into a buyback pool or hooks. The full payment is not necessarily kept in the project balance.',
     ];
     if (terminal.gateway)
       warnings.push(
@@ -786,53 +975,215 @@ export class PaymentService {
           'The pay preview includes an unrecognized active hook. Its final beneficiary output is unknown.',
         );
       const legacy111 = same(context.buybackHook, buyback111);
-      if (spec.metadata.length !== 2 + (legacy111 ? 15 : 17) * 64)
+      const is20 = same(context.buybackHook, buyback20);
+      if (
+        (!legacy111 && !readsSkipSplits(context.buybackHook)) ||
+        spec.metadata.length !== 2 + (legacy111 ? 15 : is20 ? 18 : 17) * 64
+      )
         unsupported(
           'The selected historical buyback hook uses an unsupported settlement format; its address remains available in the contract catalog.',
         );
       const decoded = legacy111
         ? decodeAbiParameters(buyback111PaySpecParameters, spec.metadata)
-        : decodeAbiParameters(buybackPaySpecParameters, spec.metadata);
+        : decodeAbiParameters(buybackPaySpecParameters, `0x${spec.metadata.slice(2, 2 + 17 * 64)}`);
       const amountToMintWith = decoded[1];
       const previewController = decoded[4];
       const skipSplits = legacy111 ? false : decoded[15];
       if (!same(previewController, context.controller))
         unsupported('The buyback preview names a different controller.');
-      if (amountToMintWith !== 0n || skipSplits)
-        unsupported(
-          'Partial buyback payments and skip-reserved-split metadata need a dedicated quote adapter.',
-        );
+      if (amountToMintWith !== 0n)
+        unsupported('Partial buyback payments need a dedicated quote adapter.');
       if (quoteBasis === 'buyback-hook-indicative-output')
         unsupported('Multiple active buyback pay specifications are not supported.');
       // An active canonical buyback hook returns weight=0: all fungible output
       // comes through this hook. The router may already have normalized its
       // returned counts (even using raw TWAP diagnostics). Replace those counts
       // with this indicative executable quote basis; never add it a second time.
-      beneficiaryTokenCount = decoded[11];
-      reservedTokenCount = decoded[12];
+      // The hook's own beneficiary/reserved preview always splits its floor (L1262).
+      // A skipping payer takes the whole swap output, so the floor is theirs and
+      // nothing is reserved (L593).
+      beneficiaryTokenCount = skipSplits ? decoded[2] : decoded[11];
+      reservedTokenCount = skipSplits ? 0n : decoded[12];
       quoteBasis = 'buyback-hook-indicative-output';
+      buybackVersion = legacy111 ? '1.1.1' : is20 ? '2.0' : '1.4';
+      if (skipSplits) skippedSplits = true;
+      // hasUserSpecifiedQuote: the caller's metadata carried a nonzero minimumSwapAmountOut. The hook
+      // then derives no TWAP floor (L1160, L1208) and checks that minimum against swap plus leftover
+      // mint instead (L571-583).
+      if (decoded[3]) hookMinimum = decoded[2];
+      // 1.4 (da85b70): a miss of the pro-rated derived floor unwinds the swap and the payment mints
+      // instead (L880-890); a caller minimum is checked on swap plus leftover mint (L571-583).
+      // 1.1.1 (7bf3c6b): any minimum is checked on swap plus leftover mint, and only a total swap
+      // failure lets a derived one go unchecked (L546-553, _swap try/catch L1394-1397).
+      hookBehavior = legacy111
+        ? hookMinimum === undefined
+          ? 'Buyback 1.1.1 checks its oracle-derived minimum against the swap plus any leftover mint and reverts below it; only a total swap failure falls back to issuance. A partial fill mints the unswapped remainder through the reserved split.'
+          : `Buyback 1.1.1 checks ${whose} minimumSwapAmountOut ${hookMinimum} against the swap plus any leftover mint and reverts below it, even after a total swap failure; no oracle minimum is derived.`
+        : hookMinimum === undefined
+          ? `Buyback ${buybackVersion} unwinds a swap that misses its pro-rated TWAP floor and the whole payment falls back to issuance; a partial fill mints the unswapped remainder through the reserved split. Both deliver less than a full swap.`
+          : `Buyback ${buybackVersion} derives no TWAP floor when ${whose} metadata sets minimumSwapAmountOut ${hookMinimum}: it reverts unless the swap plus any leftover mint reaches ${hookMinimum}. That settlement minimum, not the TWAP, protects the swap.`;
       warnings.push(
-        legacy111
-          ? 'Buyback 1.1.1 output is indicative. A total swap failure can fall back to issuance; a successful swap below its oracle minimum reverts. The terminal also enforces the reviewed beneficiary minimum.'
-          : 'Buyback output is indicative. Buyback 1.4.0 pay quotes encode three words (amountToSwapWith, minimumSwapAmountOut, skipSplits); two-word quotes revert. A pool failure or swap below the TWAP floor falls back to issuance; the transaction reverts if the final beneficiary balance increase is below its reviewed minimum.',
+        `Buyback ${buybackVersion} output is indicative. ${legacy111 ? '' : `Buyback ${buybackVersion} pay quotes encode three words (amountToSwapWith, minimumSwapAmountOut, skipSplits); two-word quotes revert. `}${hookBehavior} The terminal also reverts if the final beneficiary balance increase is below its reviewed minimum.`,
       );
     }
-    const minimum = slippageFloor(beneficiaryTokenCount, slippage);
-    if (beneficiaryTokenCount === 0n)
+    if (skippedSplits)
       warnings.push(
-        'The verified preview returns zero fungible project tokens for the beneficiary. The payment has a zero minimum and may still transfer funds.',
+        `skipSplits: tokens the hook buys from the pool already exist and go to the beneficiary as they are. Nothing is issued for that part and the reserved split gets none of it. ${
+          hookMinimum === undefined
+            ? 'A partial fill mints the unswapped remainder through the split, and a swap that misses its TWAP floor unwinds and falls back to issuance; both give the beneficiary less, so the minimum can revert the payment.'
+            : `A partial fill mints the unswapped remainder through the split; ${whose} settlement minimum counts the beneficiary's share of it.`
+        }`,
       );
-    const transaction = buildPayTx({
-      chainId: input.project.chainId,
-      terminal: terminal.address,
-      projectId: BigInt(input.project.projectId),
-      token: input.token,
-      amount,
-      beneficiary: input.beneficiary,
-      minReturnedTokens: minimum,
-      ...(input.memo === undefined ? {} : { memo: input.memo }),
-      metadata,
-    });
+    else if (choice.send)
+      warnings.push(
+        "skipSplits has no effect at this block: the buyback hook takes the issuance route (minting beats the pool for the beneficiary's share, or the pool is not set for this token). Issuance pays the reserved split as usual.",
+      );
+    if (prepared) {
+      beneficiaryTokenCount = prepared.preview.beneficiaryTokenCount;
+      reservedTokenCount = prepared.preview.reservedTokenCount;
+    }
+    // A buyback entry with no minimum of its own (caller metadata, such as a failed quote's sent back,
+    // or this service's own path) protects the swap only by the hook's floor: ask the SDK whether the
+    // pool reads now. A read that fails here is the same unknown, so the payer is told.
+    let quoteFailed = prepared?.quoteFailed === true;
+    if (!prepared && quoteBasis === 'buyback-hook-indicative-output' && hookMinimum === undefined)
+      quoteFailed = await prepareUserPay(client, {
+        chainId: input.project.chainId,
+        terminal: terminal.address,
+        projectId: BigInt(input.project.projectId),
+        token: input.token,
+        amount,
+        beneficiary: input.beneficiary,
+        slippageBps: slippage,
+        ...(buybackVersion === '2.0' || buybackVersion === '1.4'
+          ? { skipSplits: skippedSplits }
+          : {}),
+        ...(input.tiers ? { tiers: input.tiers } : {}),
+      }).then(
+        (requoted) => requoted.quoteFailed === true,
+        () => true,
+      );
+    if (quoteFailed) warnings.push(`${PAY_QUOTE_FAILED_MESSAGE} Quote again for the pool price.`);
+    // The default minimum: prepareUserPay's with skipSplits, otherwise the counted output less slippage.
+    const slippageMinimum = prepared
+      ? prepared.minReturnedTokens
+      : slippageFloor(beneficiaryTokenCount, slippage);
+    const defaultRule = prepared
+      ? "prepareUserPay's minimum: when the pool beats minting, the pool quote at this block (fee and price impact included) less slippageBps is the hook's minimumSwapAmountOut, and this minimum is the beneficiary's part of it (all of it with skipSplits, the share after the reserved split without) plus their share of any direct mint; when the route resolves to minting, the payer's mint entitlement (or the terminal's issuance) less slippageBps. Failed pool reads on an active swap refuse preparation"
+      : 'beneficiaryTokenCount less slippageBps';
+    const minimum = explicitMinimum ?? slippageMinimum;
+    const payTx = (minReturnedTokens: bigint) =>
+      buildPayTx({
+        chainId: input.project.chainId,
+        terminal: terminal.address,
+        projectId: BigInt(input.project.projectId),
+        token: input.token,
+        amount,
+        beneficiary: input.beneficiary,
+        minReturnedTokens,
+        ...(input.memo === undefined ? {} : { memo: input.memo }),
+        metadata,
+      });
+    const transaction = payTx(minimum);
+    // A buyback fill differs from the hook's TWAP floor, and an explicit minimum is checked
+    // against it: run the payment with no minimum at the quote block to see what it returns.
+    let simulatedFill: Observation<string> | undefined;
+    let fillFailure: PayFailureView | undefined;
+    if (quoteBasis === 'buyback-hook-indicative-output' || explicitMinimum !== undefined) {
+      try {
+        const { address, abi, functionName, args, value } = payTx(0n);
+        const { result } = await snapshot.client.simulateContract({
+          address,
+          abi,
+          functionName,
+          args,
+          value,
+          account: input.account,
+          blockNumber: BigInt(snapshot.evidence.blockNumber),
+          gas: 10_000_000n,
+        });
+        simulatedFill = { status: 'known', value: result.toString() };
+      } catch (error) {
+        const shown = publicPayError(error, {
+          slippageBps: slippage,
+          explicitMinimum: explicitMinimum !== undefined,
+          nft: verifiedNftHook !== undefined,
+          ...(hookMinimum === undefined
+            ? {}
+            : {
+                hookMinimumSource: input.metadata === undefined ? 'slippageBps' : 'caller metadata',
+              }),
+        });
+        fillFailure = shown.payFailure;
+        simulatedFill = { status: 'unknown', error: shown };
+      }
+    }
+    // Every selected minimum is checked against the fill when there is one. jb_prepare_pay refuses
+    // a default that protects nothing or that the fill already misses; the quote carries the same
+    // text as a warning. An explicit minimum is the caller's reviewed choice and only warns.
+    const fill = simulatedFill?.status === 'known' ? BigInt(simulatedFill.value) : undefined;
+    let refusal: DomainError | undefined;
+    if (simulatedFill?.status === 'unknown')
+      warnings.push(
+        fillFailure
+          ? `The payment reverts at the quote block even with no terminal minimum (${fillFailure.reason}): ${fillFailure.message}${fillFailure.retry ? ` ${fillFailure.retry}` : ''}`
+          : 'The payment could not be simulated at the quote block, so its minimum is not checked against a fill. Run jb_simulate_plan before signing.',
+      );
+    if (explicitMinimum !== undefined) {
+      if (fill !== undefined && explicitMinimum > fill)
+        warnings.push(
+          `minReturnedTokens ${explicitMinimum} is above the simulated fill of ${fill} at this block. The payment reverts unless the price improves before it lands.`,
+        );
+      // Lowering minReturnedTokens leaves a hook minimum in the metadata in force.
+      const stillHook =
+        hookMinimum === undefined
+          ? ''
+          : ` The hook still reverts unless the swap plus any leftover mint reaches ${whose} minimumSwapAmountOut ${hookMinimum}${input.metadata === undefined ? ' (the pool quote less slippageBps)' : ''}.`;
+      if (explicitMinimum === 0n)
+        warnings.push(
+          hookMinimum === undefined
+            ? 'minReturnedTokens 0: the payment goes through even if the beneficiary receives no project tokens.'
+            : `minReturnedTokens 0 turns off only the terminal's check.${stillHook}`,
+        );
+      else if (explicitMinimum < slippageMinimum)
+        warnings.push(
+          `minReturnedTokens ${explicitMinimum} is below the default minimum of ${slippageMinimum} (${defaultRule}), so the terminal checks less.${stillHook}`,
+        );
+    } else if (slippageMinimum === 0n) {
+      // slippageFloor keeps a positive count at least one base unit, which the terminal enforces.
+      if (verifiedNftHook !== undefined)
+        warnings.push(
+          `The verified preview returns ${beneficiaryTokenCount} fungible project tokens for the beneficiary, so the minimum is ${slippageMinimum}. The NFT is what this payment buys.`,
+        );
+      else {
+        const message = `The default minimum is ${slippageMinimum} (${defaultRule}; beneficiaryTokenCount ${beneficiaryTokenCount}, slippageBps ${slippage}), which protects nothing: the payment could deliver no project tokens. jb_prepare_pay and jb_prepare_721_pay refuse it. Pass a positive, reviewed minReturnedTokens${fill === undefined ? '' : ` (the simulated fill at this block is ${fill})`}, or minReturnedTokens "0" to pay knowing the beneficiary may receive none.`;
+        warnings.push(message);
+        refusal = new DomainError('PAY_MINIMUM_PROTECTS_NOTHING', message, {
+          details: {
+            beneficiaryTokenCount: beneficiaryTokenCount.toString(),
+            defaultMinimum: slippageMinimum.toString(),
+            ...(fill === undefined ? {} : { simulatedFill: fill.toString() }),
+          },
+        });
+      }
+    } else if (fill !== undefined && slippageMinimum > fill) {
+      const suggested = slippageFloor(fill, slippage);
+      const message = `The default minimum ${slippageMinimum} (${defaultRule}) is above the simulated fill of ${fill} at this block, so the payment would revert at this price.${quoteBasis === 'buyback-hook-indicative-output' && !prepared ? ` beneficiaryTokenCount is a conditional swap figure. ${hookBehavior}` : ''} jb_prepare_pay and jb_prepare_721_pay refuse it. Review the fill and pass minReturnedTokens; ${suggested} is the fill less slippageBps.`;
+      warnings.push(message);
+      refusal = new DomainError('PAY_DEFAULT_MINIMUM_ABOVE_FILL', message, {
+        details: {
+          defaultMinimum: slippageMinimum.toString(),
+          simulatedFill: fill.toString(),
+          suggestedMinReturnedTokens: suggested.toString(),
+        },
+      });
+    }
+    const hookCheck =
+      hookMinimum !== undefined
+        ? `The hook separately requires ${whose} minimumSwapAmountOut ${hookMinimum} from the swap plus any leftover mint and reverts below it, whatever minReturnedTokens says; no TWAP floor applies.`
+        : buybackVersion === '1.1.1'
+          ? "The hook's own oracle-derived minimum is a separate check on the swap plus leftover mint."
+          : "The hook's own TWAP floor is a separate check on the swap.";
     const quote = {
       operation: 'pay' as const,
       project: input.project,
@@ -853,16 +1204,85 @@ export class PaymentService {
         reservedTokenCount: preview.reservedTokenCount.toString(),
       },
       minimumBeneficiaryTokenCount: minimum.toString(),
+      ...(hookMinimum === undefined
+        ? {}
+        : {
+            hookMinimumSwapAmountOut: hookMinimum.toString(),
+            hookMinimumSource: input.metadata === undefined ? 'slippageBps' : 'caller metadata',
+          }),
+      minimumBasis:
+        explicitMinimum !== undefined ? 'explicit' : prepared ? 'prepareUserPay' : 'slippage',
+      skipSplits: {
+        requested: choice.requested,
+        sent: choice.send,
+        // From the hook's own specification, not from eligibility.
+        applied: skippedSplits,
+        reason: skippedSplits
+          ? !choice.send
+            ? "On: the caller's metadata carries a skip entry."
+            : choice.requested === null
+              ? 'On by default on buyback 1.4. Pass skipSplits false when the payment should honor the reserved split.'
+              : 'On, as requested.'
+          : choice.send
+            ? 'Sent, but the hook takes the issuance route at this block, which pays the reserved split.'
+            : choice.reason,
+      },
+      ...(simulatedFill ? { simulatedBeneficiaryTokenCount: simulatedFill } : {}),
+      ...(buybackVersion
+        ? {
+            buybackHook: {
+              address: context.buybackHook,
+              version: buybackVersion,
+              status: buybackVersion === '2.0' ? 'current' : 'retired, still serving this project',
+              skipSplits: skippedSplits,
+            },
+          }
+        : {}),
+      tokenCounts: {
+        beneficiaryTokenCount: prepared
+          ? "prepareUserPay's preview: when the pool beats minting, the pool quote at this block (fee and price impact included), all of it with skipSplits or the beneficiary's share after the reserved split without, plus their share of any direct mint; otherwise the terminal or hook preview."
+          : quoteBasis === 'buyback-hook-indicative-output'
+            ? `A conditional swap figure: ${skippedSplits ? 'all' : "the payer's share"} of the ${hookMinimum === undefined ? `buyback hook's ${buybackVersion === '1.1.1' ? 'oracle' : 'TWAP'}-derived minimum swap output` : `${input.metadata === undefined ? "prepareUserPay's" : "caller's own"} settlement minimum (minimumSwapAmountOut ${hookMinimum}), which the hook enforces in place of a derived floor`}${skippedSplits ? ', since skipSplits keeps the reserved split out of the swap' : ''}, if the whole payment swaps. ${hookBehavior} The default minimum is computed from this count and checked against simulatedBeneficiaryTokenCount.`
+            : "The terminal's issuance preview for the payer. The minimum is computed from this count.",
+        minimumBeneficiaryTokenCount: `${
+          explicitMinimum === undefined
+            ? `${defaultRule.charAt(0).toUpperCase()}${defaultRule.slice(1)}.`
+            : hookMinimum === undefined || input.metadata !== undefined
+              ? 'The caller-supplied minReturnedTokens; slippageBps does not change it.'
+              : `The caller-supplied minReturnedTokens. slippageBps still sets the hook's minimumSwapAmountOut ${hookMinimum}, which stays in force.`
+        } The terminal measures the beneficiary's project-token balance increase (credits plus ERC-20) across the whole payment and reverts below this figure.${
+          quoteBasis === 'buyback-hook-indicative-output'
+            ? skippedSplits
+              ? ` With skipSplits that increase is the whole swap output, plus the beneficiary's share after the reserved split of any leftover or fallback issuance. ${hookCheck}`
+              : ` With the buyback hook that increase is the beneficiary's share after the reserved split, whether the hook swaps, mints leftover input, or falls back to issuance. ${hookCheck}`
+            : ''
+        }`,
+        ...(simulatedFill
+          ? {
+              simulatedBeneficiaryTokenCount:
+                'The beneficiary token count from running this payment with no minimum at the quote block: the fill at this price. To accept at most N% less, set minReturnedTokens to this count less N%.',
+            }
+          : {}),
+        rawTerminalPreview:
+          'The unadjusted terminal or router preview, for diagnosis only. The minimum does not use it.',
+        simulation:
+          quoteBasis === 'buyback-hook-indicative-output'
+            ? "jb_prepare_pay preflight and jb_simulate_plan return the count at that block, swapping at the pool spot price. It can sit well above beneficiaryTokenCount, which already includes the hook's slippage allowance; only the minimum is enforced."
+            : 'jb_prepare_pay preflight and jb_simulate_plan return the count at that block. Only the minimum is enforced.',
+      },
       slippageBps: Number(slippage),
       metadata,
       hooks: jsonSafe(hooks),
+      hooksAmountUnit: terminal.isRouter
+        ? 'hooks[].amount is the part of the payment forwarded to that hook, in base units of the token the routed terminal receives.'
+        : 'hooks[].amount is the part of the payment forwarded to that hook, in payment token base units (same unit as payment.amount).',
       rulesetId: context.ruleset.id.toString(),
       routeEvidence: route.evidence,
       // One evidence entry per chain: the quote's block. The route's own block is in the summary.
       evidence: [snapshot.evidence],
       warnings,
     };
-    return { quote, transaction, snapshot, beside: extra };
+    return { quote, transaction, snapshot, beside: extra, refusal };
   }
 
   private async cashOut(input: CashOutInput) {
@@ -906,7 +1326,7 @@ export class PaymentService {
       if (preview.rulesetId !== BigInt(context.ruleset.id))
         throw new DomainError(
           'INVALID_PREVIEW',
-          'The cash-out preview ruleset does not match the verified current ruleset.',
+          'The cash out preview ruleset does not match the verified current ruleset.',
         );
       for (const spec of preview.hookSpecifications) {
         if (spec.noop) continue;
@@ -915,7 +1335,7 @@ export class PaymentService {
         const revFee = context.revOwner !== undefined && same(spec.hook, context.revOwner);
         if (!buyback && !revFee)
           unsupported(
-            'The cash-out preview includes an unrecognized active hook; its return cannot safely be inferred.',
+            'The cash out preview includes an unrecognized active hook; its return cannot safely be inferred.',
           );
       }
     }
@@ -925,18 +1345,18 @@ export class PaymentService {
     // SDK resolution may choose its zero treasury fallback when applying user
     // slippage to an active pool preview no longer beats the direct route.
     // That pool preview does not contain a fresh treasury quote. Never emit its
-    // zero terminal minimum with empty metadata as if it protected a cash-out.
+    // zero terminal minimum with empty metadata as if it protected a cash out.
     if (activeBuyback && prepared.route.route !== 'amm') {
       throw new DomainError(
         'CASH_OUT_ROUTE_REQUIRES_REQUOTE',
-        'The protected buyback quote no longer selects the pool. A new explicit treasury-route quote is required; no floorless cash-out was prepared.',
+        'The protected buyback quote no longer selects the pool. A new explicit terminal-route quote is required; no floorless cash out was prepared.',
         { retryable: true },
       );
     }
     const route = prepared.route;
     const warnings = [
-      'The quote uses the terminal cash-out path and recognized hooks. Direct market sales have not been compared.',
-      'Cash-out preview does not prove the caller has burn permission or the holder has sufficient tokens. The exact transaction must be simulated as the stated account.',
+      'The quote uses the terminal cash out path and recognized hooks. Direct market sales have not been compared.',
+      'Cash out preview does not prove the caller has burn permission or the holder has sufficient tokens. The exact transaction must be simulated as the stated account.',
     ];
     if (context.revOwner)
       warnings.push(
@@ -944,11 +1364,11 @@ export class PaymentService {
       );
     if (route.route === 'amm')
       warnings.push(
-        'The protected minimum is enforced by buyback cash-out metadata; the terminal minimum is zero for this route. Re-quote if the route changes.',
+        'The protected minimum is enforced by buyback cash out metadata; the terminal minimum is zero for this route. Re-quote if the route changes.',
       );
     if (!isNative(input.tokenToReclaim))
       warnings.push(
-        'ERC-20 transfer taxes and rebases are not modeled. The treasury minimum protects the terminal net transfer amount, which can differ from the recipient balance increase for such tokens.',
+        'ERC-20 transfer taxes and rebases are not modeled. The terminal minimum protects the terminal net transfer amount, which can differ from the recipient balance increase for such tokens.',
       );
     const quote = {
       operation: 'cash_out' as const,
@@ -981,11 +1401,13 @@ export class PaymentService {
       treasuryNet: route.treasuryNet.toString(),
       cashOutTaxRate: prepared.preview.cashOutTaxRate.toString(),
       hooks: jsonSafe(prepared.preview.hookSpecifications),
+      hooksAmountUnit:
+        'hooks[].amount is the part of the reclaimed amount forwarded to that hook, in tokenToReclaim base units.',
       rulesetId: context.ruleset.id.toString(),
       evidence: [snapshot.evidence],
       warnings,
     };
-    return { quote, prepared };
+    return { quote, prepared, client };
   }
 
   private async payout(input: PayoutInput) {
@@ -1014,16 +1436,28 @@ export class PaymentService {
       BigInt(input.currency),
       0n,
     ] as const;
-    const simulated = await client.simulateContract({
-      address: terminal,
-      abi: jbMultiTerminalAbi,
-      functionName: 'sendPayoutsOf',
-      args,
-      account: input.account,
-      blockNumber: BigInt(snapshot.evidence.blockNumber),
-      gas: 10_000_000n,
-    });
+    const simulated = await client
+      .simulateContract({
+        address: terminal,
+        abi: jbMultiTerminalAbi,
+        functionName: 'sendPayoutsOf',
+        args,
+        account: input.account,
+        blockNumber: BigInt(snapshot.evidence.blockNumber),
+        gas: 10_000_000n,
+      })
+      .catch((error: unknown) => {
+        const revert = revertOf(error);
+        if (revert?.errorName === 'JBTerminalStore_InadequateTerminalStoreBalance')
+          throw new DomainError(
+            'NOTHING_TO_PAY_OUT',
+            `Nothing to pay out: this payout needs ${revert.args?.[0]} token base units, and the project's balance in this terminal is ${revert.args?.[1]}. Lower the amount or wait for funds.`,
+            { details: revert },
+          );
+        throw error;
+      });
     const gross = simulated.result;
+    const payable = gross > 0n;
     const isCurrencyConversion = input.currency !== accounting.currency;
     const minimum = isCurrencyConversion ? slippageFloor(gross, slippage) : gross;
     const transaction = call(
@@ -1045,6 +1479,12 @@ export class PaymentService {
       currency: input.currency,
       accountingCurrency: accounting.currency,
       isCurrencyConversion,
+      payable,
+      ...(payable
+        ? {}
+        : {
+            reason: NOTHING_PAYABLE,
+          }),
       grossAmountRecorded: gross.toString(),
       minimumGrossAmountRecorded: minimum.toString(),
       slippageBps: isCurrencyConversion ? Number(slippage) : 0,

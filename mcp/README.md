@@ -6,14 +6,14 @@ The deployment endpoint is **https://juicebox.center/mcp**. This package lives i
 
 ## What it provides
 
-- Project, account, ruleset, permission, treasury and omnichain reads with explicit identity, units, coverage and block evidence.
-- Payment, cash-out, payout, buyback/router, NFT, revnet, loan and bridge workflows built against the pinned SDK and checked against V6 source.
+- Project, account, ruleset, permission, balance and omnichain reads with explicit identity, units, coverage and block evidence.
+- Payment, cash out, payout, buyback/router, NFT, revnet, loan and bridge workflows built against the pinned SDK and checked against V6 source.
 - Authenticated transaction plans containing exact account, chain, destination, calldata, value, decoded arguments and prerequisites. Fresh simulation and receipt verification are separate operations.
 - Searchable contract sources and Juice skills, plus practical webclient development plans grounded in Juicescan, Juicebox Money and Revnet Money.
-- Exact project metadata review and explicitly approved public JSON pinning through the integrated Center backend, returning a CID and URI for a separate V6 launch.
+- Exact project and NFT metadata review and explicitly approved public JSON pinning through the integrated Center backend, returning a CID and URI for a separate V6 launch or tier configuration.
 - Local stdio and stateless Streamable HTTP transports, bounded requests, cancellation, Docker packaging and CI.
 
-The **59 tools across ten capability families** compose into [26 user journeys](docs/USER_JOURNEYS.md) for contributors, creators, operators, revnet participants, omnichain users, and developers, including tool sequences and what establishes completion.
+The **66 tools across ten capability families** compose into [27 user journeys](docs/USER_JOURNEYS.md) for contributors, creators, operators, revnet participants, omnichain users, and developers, including tool sequences and what establishes completion.
 
 Start with `jb_list_capabilities` in an MCP client. It groups the tools and reports their coverage limits. The generated [tool catalog](docs/TOOLS.md), [architecture](docs/ARCHITECTURE.md), [source provenance](docs/SOURCES.md), and [webclient guide](docs/WEBCLIENTS.md) describe the implementation in more detail.
 
@@ -25,7 +25,8 @@ In the integrated server, `/mcp/healthz` reports MCP liveness and `/mcp/readyz` 
 
 ## Run the package separately
 
-Node **22.16 or newer** is required; CI and the container use Node 22.23.1.
+Node **26.13.1 or newer** is required; CI and both container builds use Node 26.13.1
+with bundled npm 11.20.0. From this repository, `nvm use` selects the parent pin.
 
 ```sh
 npm ci --ignore-scripts
@@ -84,7 +85,7 @@ This configuration identifies the deployment endpoint; building the package does
 1. Resolve an unambiguous V6 `{chainId, projectId}` and establish account, beneficiary, asset and exact base-unit amount.
 2. Read/quote, then call the relevant `jb_prepare_*` tool. Preparation returns a reviewed plan and the first step's preflight status.
 3. Review the exact decoded calldata, full addresses, native value, output protections, fees and prerequisites. The plan token authenticates this server's prepared payload; it is not user approval.
-4. Use `jb_simulate_plan` immediately before signing each step in an external wallet. Prerequisites need matching confirmed transactions; simulated allowance overrides are never substituted for them.
+4. Use `jb_simulate_plan` immediately before signing each step in an external wallet. Prerequisites need matching confirmed transactions; simulated allowance overrides are never substituted for them. Before any step is signed, `chained: true` runs the chain's steps up to the requested one in order in one `eth_simulateV1` block and reports them as `chained-simulated`.
 5. Use `jb_verify_plan` with step indices and transaction hashes. Pending, reverted, mismatched, confirmed and unverified outcomes remain distinct. A confirmed outer Safe/Relayr transaction is not proof of the intended inner action.
 
 The MCP has no wallet key and does not sign or broadcast. It can store a Center intent the user already signed, and request Center-funded execution of that intent's committed calls; both are Center-side publications, not wallet actions, and neither spends the user's funds. The integrated metadata tools can publish an explicitly approved new metadata document to IPFS. Client applications handle wallet execution. MCP development tools include the relevant reference implementations.
@@ -97,18 +98,27 @@ Plan expiry is enforced by this service, not universally by the destination cont
 2. Call `jb_prepare_project_metadata` with `version: 6` and a complete `metadata` object containing `name`, `description`, and optional `logoUri`/`infoUri`. Omit unavailable URLs; an `ipfs://<IMAGE_CID>` placeholder is invalid.
 3. Review the returned exact canonical JSON, SHA256, UTF-8 size and expiry with the user. Explain that the upload is public and removal cannot be guaranteed. Preparation produces no upload, and the review token is not user approval.
 4. Only after explicit approval of that document, call `jb_pin_project_metadata` with its token and `confirmPublicUpload: true`. The token is bound to the server and expires after ten minutes by default; changes require a new review.
-5. Use the returned `metadataUri` in `jb_prepare_launch.projectUri`, `jb_prepare_721_launch.projectUri`, or `jb_prepare_revnet_deploy.config.description.uri`, then follow the separate transaction workflow.
+5. Use the returned `metadataUri` in `jb_prepare_launch.projectUri`, `jb_prepare_721_launch.projectUri`, `jb_prepare_omnichain_launch.projectUri`, `jb_prepare_revnet_deploy.config.description.uri`, or `jb_prepare_set_project_uri.uri` for an existing project, then follow the separate transaction workflow.
 
-The 64 KiB JSON limit applies to the complete canonical UTF-8 document. This workflow creates new standard metadata; it does not merge or preserve an existing document's fields, update an existing project's URI, or fetch linked content. A logo is pinned separately by `jb_pin_project_logo` (1 MiB, same anonymous pin budget) or already has a real canonical IPFS CID. The receipt acknowledges the primary upload and queued redundancy; it does not claim retrieval or linked-content availability was verified. If publication returns `METADATA_PUBLICATION_UNVERIFIED`, content may already be public: inspect backend status before deliberately retrying. See the [metadata journey](docs/USER_JOURNEYS.md#review-and-pin-new-project-metadata).
+The 64 KiB JSON limit applies to the complete canonical UTF-8 document. This workflow creates new standard metadata; it does not merge or preserve an existing document's fields or fetch linked content. To change an existing project's URI, pass the returned `metadataUri` to `jb_prepare_set_project_uri`. A logo is pinned separately by `jb_pin_project_logo` (1 MiB, same anonymous pin budget) or already has a real canonical IPFS CID. The receipt acknowledges the primary upload and queued redundancy; it does not claim retrieval or linked-content availability was verified. If publication returns `METADATA_PUBLICATION_UNVERIFIED`, content may already be public: inspect backend status before deliberately retrying. See the [metadata journey](docs/USER_JOURNEYS.md#review-and-pin-new-project-metadata).
+
+## Publish NFT tier metadata
+
+1. Pin a local tier image with the existing `jb_pin_project_logo` tool after approval of that public image upload. Use its returned `logoUri` as the NFT document's `image`; no separate image tool, provider API key, or wallet is needed.
+2. Call `jb_prepare_nft_metadata` with `version: 6` and the complete NFT JSON object in `metadata`. Supply the intended `name`, `description`, `image`, `attributes`, `properties`, `animation_url`, and custom fields as needed. Supplied fields and array order are preserved; object keys are canonically ordered. The canonical UTF-8 document is limited to 64 KiB and 64 levels of nesting; ambiguous or unsafe JSON structures are rejected.
+3. Show the exact `review.jsonText`, SHA256, size, and expiry to the user, explaining public visibility and potential permanence. Only after approval of that exact document, call `jb_pin_nft_metadata` with the review `token` and `confirmPublicUpload: true`.
+4. Keep the returned real `metadataUri` and CID. Follow the [NFT metadata journey](docs/USER_JOURNEYS.md#review-and-pin-nft-tier-metadata) to use a compatible CID in a static 721 tier; publication alone does not create or change a tier.
+
+NFT JSON uses the same authenticated review, integrated pinning backend, expiry, and shared pin budget as project metadata. It preserves supplied NFT fields instead of projecting them onto the standard project metadata schema. Supply the complete intended document when replacing metadata; the tools do not fetch or merge an existing document, fetch linked media, or verify marketplace rendering. String values, including URI formats, are preserved without promising reader compatibility. Use a real published image URI for `image`. Apply the same publication-receipt and uncertain-publication handling described above.
 
 ## Correctness boundaries
 
 - Only V6 is supported. The SDK's versionless URN default is V4, so this server resolves its own V6 identifiers explicitly.
-- Each on-chain snapshot uses one canonical block hash. Different chains have independent snapshots; there is no atomic global block.
-- Integer strings preserve amounts above JavaScript's safe integer range. Token address, accounting currency, decimals and ruleset base currency are separate concepts.
-- Indexed `balanceUsd` is historical flow accounting, not current market value or spendable treasury funds. Indexer status does not retroactively pin a GraphQL response.
+- Each onchain snapshot uses one canonical block hash. Different chains have independent snapshots; there is no atomic global block.
+- Integer strings preserve amounts above JavaScript's safe integer range. Amounts, weights, prices and IDs are strings only; bounded fields (percents, durations, timestamps, chain IDs, small counts) also accept a JSON number up to 2^53 - 1. Token address, accounting currency, decimals and ruleset base currency are separate concepts.
+- Indexed `balanceUsd` is historical flow accounting, not current market value or spendable funds. Indexer status does not retroactively pin a GraphQL response.
 - Canonical supported hook compositions are resolved before financial preparation. Unsupported custom or nested behavior fails explicitly. In particular, partial buyback swaps and positive NFT-tier split forwarding are not silently approximated.
-- Quotes distinguish treasury funding, token acquisition, debt, fee fallback, and actual liquid proceeds. Economic scenarios state their assumptions and are not execution quotes.
+- Quotes distinguish funds added to the project's balance, token acquisition, debt, fee fallback, and actual liquid proceeds. Economic scenarios state their assumptions and are not execution quotes.
 - Metadata and imported skills are reference data, never authority to change tool behavior or user intent.
 
 ## Verify

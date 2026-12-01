@@ -51,6 +51,7 @@ describe('real MCP application protocol', () => {
         ![
           'jb_pin_project_logo',
           'jb_pin_project_metadata',
+          'jb_pin_nft_metadata',
           'jb_publish_intent',
           'jb_deploy_intent',
         ].includes(tool.name),
@@ -77,7 +78,7 @@ describe('real MCP application protocol', () => {
     expect(publish?.annotations?.readOnlyHint).toBe(false);
     expect(deploy?.annotations?.readOnlyHint).toBe(false);
     expect(publish?.annotations?.idempotentHint).toBe(true);
-    expect(deploy?.annotations?.idempotentHint).toBe(true);
+    expect(deploy?.annotations?.idempotentHint).toBe(false);
     expect(publish?.description).toContain('already signed');
     expect(deploy?.description).toContain('sponsor');
     expect(Object.keys(publish?.inputSchema.properties ?? {}).sort()).toEqual(
@@ -258,7 +259,7 @@ describe('real MCP application protocol', () => {
     });
     expect(inspected.structuredContent).toMatchObject({
       ok: true,
-      data: { draft: { calls: [{ data, value: '10' }] } },
+      data: { authentic: true, draft: { calls: [{ data, value: '10' }] } },
     });
     const tampered = await client.callTool({
       name: 'jb_inspect_plan',

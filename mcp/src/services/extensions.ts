@@ -15,6 +15,7 @@ import {
   buildBorrowTx,
   buildBridgeClaimTx,
   buildRepayLoanTx,
+  buildSetPermissionsTx,
   buildSyncAccountingDataTx,
   CCIP_SUCKER_TRANSPORT_VALUES,
   NATIVE_SUCKER_TRANSPORT_VALUES,
@@ -40,6 +41,8 @@ import {
 } from 'viem';
 import { z } from 'zod';
 import { DomainError } from '../domain/errors.js';
+import { UNITS } from '../domain/units.js';
+import { feelessAbi } from './payments.js';
 import {
   addressSchema,
   chainIdSchema,
@@ -70,9 +73,9 @@ export const quoteLoanInputSchema = z
   .object({
     project: projectSchema,
     holder: nonzeroAddress,
-    token: nonzeroAddress,
-    collateralCount: collateralSchema,
-    prepaidFeePercent: z.number().int().min(25).max(500),
+    token: nonzeroAddress.describe(UNITS.token),
+    collateralCount: collateralSchema.describe(UNITS.collateralCount),
+    prepaidFeePercent: z.number().int().min(25).max(500).describe(UNITS.prepaidFeePercent),
     beneficiary: nonzeroAddress,
   })
   .strict();
@@ -126,7 +129,7 @@ const proofSchema = z.tuple([
 ]);
 export const bridgeClaimSchema = z
   .object({
-    token: nonzeroAddress,
+    token: nonzeroAddress.describe(UNITS.token),
     leaf: z
       .object({
         index: uintSchema.refine(
@@ -161,11 +164,6 @@ export const prepareAccountingSyncInputSchema = z
   })
   .strict();
 
-// The SDK does not currently export JBFeelessAddresses. This is the exact v6 interface;
-// its caller is the terminal's caller (REVLoans), not the end-user beneficiary.
-const feelessAbi = parseAbi([
-  'function isFeelessFor(address addr,uint256 projectId,address caller) view returns (bool)',
-]);
 const SIMULATION_GAS = 10_000_000n;
 const sameAddress = (left: Address, right: Address) => left.toLowerCase() === right.toLowerCase();
 const block = (snapshot: RpcSnapshot) => BigInt(snapshot.evidence.blockNumber);
@@ -426,6 +424,7 @@ export class ExtensionService {
         functionName: 'currentSurplusOf',
         args: [config.projectId, [input.token], BigInt(context.decimals), BigInt(context.currency)],
       }),
+      // The caller is the terminal's caller (REVLoans), not the end-user beneficiary.
       client.readContract({
         ...pin,
         address: feelessAddresses,
@@ -558,7 +557,7 @@ export class ExtensionService {
     if (BigInt(quote.availableGrossDebt) === 0n)
       throw new DomainError(
         'NOTHING_BORROWABLE',
-        'The live borrow quote is zero; available surplus or the cash-out delay prevents a loan.',
+        'The live borrow quote is zero; available surplus or the cash out delay prevents a loan.',
       );
     await this.requirePermission(
       snapshot,
@@ -579,20 +578,13 @@ export class ExtensionService {
       }
       calls.push(
         preparedCall(
-          {
+          buildSetPermissionsTx({
             chainId: input.project.chainId,
-            address: config.permissions,
-            abi: jbPermissionsAbi,
-            functionName: 'setPermissionsFor',
-            args: [
-              input.holder,
-              {
-                operator: config.loans,
-                projectId: config.projectId,
-                permissionIds: quote.burnPermission.proposal.resultingPermissionIds,
-              },
-            ],
-          },
+            account: input.holder,
+            operator: config.loans,
+            projectId: config.projectId,
+            permissionIds: quote.burnPermission.proposal.resultingPermissionIds,
+          }),
           'Grant REVLoans BURN_TOKENS (11), preserving existing project permissions',
         ),
       );
@@ -766,7 +758,7 @@ export class ExtensionService {
       if (delay > BigInt(snapshot.evidence.timestamp)) {
         throw new DomainError(
           'PARTIAL_REPAY_QUOTE_UNAVAILABLE',
-          'During a cash-out delay the public capacity view returns zero, while partial repayment uses uncensored capacity. A full repayment can be prepared.',
+          'During a cash out delay the public capacity view returns zero, while partial repayment uses uncensored capacity. A full repayment can be prepared.',
         );
       }
       if (!sameAddress(context.token, live.loan.sourceToken))
@@ -987,7 +979,7 @@ export class ExtensionService {
       operation: 'bridge_claim',
       account: input.account,
       project: input.project,
-      calls: [preparedCall(tx, 'Claim bridged project tokens and settle treasury backing')],
+      calls: [preparedCall(tx, 'Claim bridged project tokens and settle their backing')],
       evidence: [snapshot.evidence],
       summary: {
         claim: input.claim,

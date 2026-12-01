@@ -49,7 +49,34 @@ const READ_METHODS = new Set([
   'eth_gasPrice',
   'eth_maxPriorityFeePerGas',
   'eth_feeHistory',
+  'eth_simulateV1',
 ]);
+
+const FUNDED_METHODS = new Set([
+  'eth_call',
+  'eth_estimateGas',
+  'eth_simulateV1',
+  'eth_sendRawTransaction',
+  'eth_sendTransaction',
+]);
+
+/**
+ * geth answers -32000 "insufficient funds for gas * price + value" (or "... for transfer"); reth
+ * answers -32003 "EVM error: OutOfFunds". Anchored to the start, so a contract revert reason, a
+ * -32603 provider message or a URL that merely contains the words never matches.
+ */
+export function nativeBalanceRefusal(
+  method: string,
+  error: { code: number; message: string },
+): boolean {
+  return (
+    FUNDED_METHODS.has(method) &&
+    (error.code === -32000 || error.code === -32003) &&
+    /^(?:insufficient funds for (?:gas \* price \+ value|transfer)|EVM error: OutOfFunds)\b/i.test(
+      error.message,
+    )
+  );
+}
 
 /** Replace implicit latest with one observed block for every nested SDK eth_call. */
 export function pinRpcParameters(
@@ -62,7 +89,9 @@ export function pinRpcParameters(
   const index =
     method === 'eth_getStorageAt'
       ? 2
-      : ['eth_call', 'eth_getBalance', 'eth_getCode', 'eth_estimateGas'].includes(method)
+      : ['eth_call', 'eth_getBalance', 'eth_getCode', 'eth_estimateGas', 'eth_simulateV1'].includes(
+            method,
+          )
         ? 1
         : method === 'eth_getBlockByNumber'
           ? 0
@@ -138,6 +167,26 @@ export class RpcPool implements RpcProvider {
                 gas: numberToHex(requested > 30_000_000n ? 30_000_000n : requested),
               };
             }
+            if (method === 'eth_simulateV1') {
+              // One block of exact calls on real state: no state, block or gas overrides.
+              const options = parameters[0] as { blockStateCalls?: unknown } | undefined;
+              const blocks = options?.blockStateCalls;
+              const block = Array.isArray(blocks) && blocks.length === 1 ? blocks[0] : undefined;
+              if (
+                typeof block !== 'object' ||
+                block === null ||
+                Object.keys(block).some((key) => key !== 'calls') ||
+                !Array.isArray((block as { calls?: unknown }).calls) ||
+                (block as { calls: unknown[] }).calls.length > 16 ||
+                (block as { calls: unknown[] }).calls.some(
+                  (call) => typeof call !== 'object' || call === null || 'gas' in call,
+                )
+              )
+                throw new DomainError(
+                  'RPC_INVALID_CALL',
+                  'Simulate one block of at most 16 calls, without overrides.',
+                );
+            }
             if (method === 'eth_getLogs') {
               const filter = parameters[0] as
                 | { fromBlock?: string; toBlock?: string; blockHash?: string }
@@ -186,13 +235,22 @@ export class RpcPool implements RpcProvider {
               );
             if (result.data.error) {
               // viem needs a JSON-RPC code/data to classify contract reverts. Never forward messages/URLs.
+              // The one node text passed on is a fixed phrase viem reads as InsufficientFundsError,
+              // and only for a node's own native-balance refusal of a call, estimate or send.
               const data = result.data.error.data;
-              throw Object.assign(new Error('RPC request failed.'), {
-                code: result.data.error.code,
-                ...(typeof data === 'string' && /^0x[0-9a-f]*$/i.test(data) && data.length < 65538
-                  ? { data }
-                  : {}),
-              });
+              throw Object.assign(
+                new Error(
+                  nativeBalanceRefusal(method, result.data.error)
+                    ? 'insufficient funds for gas * price + value'
+                    : 'RPC request failed.',
+                ),
+                {
+                  code: result.data.error.code,
+                  ...(typeof data === 'string' && /^0x[0-9a-f]*$/i.test(data) && data.length < 65538
+                    ? { data }
+                    : {}),
+                },
+              );
             }
             if (method === 'eth_getLogs' && blockNumber !== undefined && blockHash !== undefined) {
               const canonical = await this.client(chainId).getBlock({ blockNumber });

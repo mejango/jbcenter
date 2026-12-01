@@ -3,7 +3,8 @@ import { encodeFunctionData, zeroAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { createApp, originsForEnvironment } from "../src/app.js";
-import { JUICESCAN } from "../src/journeyGraph.js";
+import { JUICESCAN_URL } from "../src/directory.js";
+import { firstPartyForEnvironment } from "../src/firstParty.js";
 import { DeploymentVerificationError } from "../src/deploymentVerifier.js";
 import { SAFE_ABI, SAFE_FACTORY, SAFE_FALLBACK, SAFE_SINGLETON } from "../src/safe.js";
 import { LaneError } from "../src/sponsor/chain.js";
@@ -12,36 +13,6 @@ import type { RpcGateway } from "../src/rpc.js";
 import type { Store } from "../src/store.js";
 import type { Intent, IntentDeploy, RelayRequest, SearchPage } from "../src/types.js";
 import { MemoryStore } from "./support/memoryStore.js";
-
-describe('reserved production credential origin during rollout', () => {
-  it.each(['/', '/accounts', '/assets/accounts.js', '/wallet', '/ipfs/bafytest'])('keeps %s closed before the wallet host is configured', async path => {
-    const response = await createApp(new MemoryStore()).request('https://wallet.juicebox.center' + path);
-    expect(response.status).toBe(503);
-    expect(response.headers.get('cache-control')).toBe('no-store');
-    expect(response.headers.get('content-security-policy')).toContain("default-src 'none'");
-    expect(response.headers.get('set-cookie')).toBeNull();
-    expect(await response.text()).not.toContain('<script');
-  });
-  it('protects the actual Host header without trusting forwarded-host claims', async () => {
-    const app = createApp(new MemoryStore());
-    expect((await app.request('http://localhost/accounts', { headers: { Host: 'WALLET.JUICEBOX.CENTER:8080' } })).status).toBe(503);
-    expect((await app.request('https://juicebox.center/', { headers: { 'X-Forwarded-Host': 'wallet.juicebox.center' } })).status).toBe(200);
-  });
-  it.each([
-    ['https://signa.center', 'SIGNA.CENTER:443', 'https://signa.center:8443'],
-    ['https://signa.center:8443', 'SIGNA.CENTER:8443', 'https://signa.center:9443'],
-    ['http://[::1]:3000', '[::1]:3000', 'http://[::1]:3001'],
-  ])('reserves configured credential origin %s without swallowing another port', async (origin, host, other) => {
-    const app = createApp(new MemoryStore(), { walletOrigins: [origin] });
-    for (const path of ['/', '/accounts', '/assets/accounts.js', '/ipfs/bafytest', '/mcp']) {
-      expect((await app.request(origin + path)).status).toBe(503);
-      expect((await app.request('https://juicebox.center' + path, { headers: { Host: host } })).status).toBe(503);
-    }
-    expect((await app.request(other + '/')).status).toBe(200);
-    expect((await app.request(origin + '/', { headers: { Host: 'juicebox.center' } })).status).toBe(503);
-    expect((await app.request('https://juicebox.center/', { headers: { 'X-Forwarded-Host': host } })).status).toBe(200);
-  });
-});
 
 const account = privateKeyToAccount(
   "0x0123456789012345678901234567890123456789012345678901234567890123",
@@ -181,12 +152,12 @@ describe("JB Center API", () => {
     expect(css.status).toBe(200);
     expect(css.headers.get("content-type")).toContain("text/css");
     expect((await css.text()).length).toBeGreaterThan(0);
-    const script = html.match(/<script defer src="([^"]+)"/);
-    expect(script).not.toBeNull();
-    const js = await app.request(script![1]!);
-    expect(js.status).toBe(200);
-    expect(js.headers.get("content-type")).toContain("application/javascript");
-    expect((await js.text()).length).toBeGreaterThan(0);
+    expect(html).not.toContain("<script");
+    const markdown = await app.request("/", { headers: { accept: "text/markdown, text/html" } });
+    expect(markdown.headers.get("content-type")).toContain("text/markdown");
+    expect(markdown.headers.get("vary")).toBe("Accept");
+    expect(response.headers.get("vary")).toBe("Accept");
+    expect(await markdown.text()).toBe(await (await app.request("/llms.txt")).text());
     const head = await app.request("/", { method: "HEAD" });
     expect(head.status).toBe(200);
     expect(head.headers.get("content-type")).toContain("text/html");
@@ -207,7 +178,14 @@ describe("JB Center API", () => {
     expect(index.status).toBe(200);
     expect(index.headers.get("content-type")).toContain("text/plain");
     expect(await index.text()).toContain("https://juicebox.center/api/v1/capabilities");
+    const skill = await app.request("/skill.md");
+    expect(skill.headers.get("content-type")).toContain("text/markdown");
+    const skillText = await skill.text();
+    expect(skillText).toMatch(/^---\nname: juicebox-center\ndescription: .+\n---\n/);
+    expect(skillText).toContain("https://juicebox.center/mcp");
+    expect(skillText).toContain("A Signa bot grant does not authorize spending wallet funds.");
     const discovery = await (await app.request("/llms.txt")).text();
+    expect(discovery).toContain("https://juicebox.center/skill.md");
     expect(discovery).toContain("https://juicebox.center/api/docs/project-intents");
     expect(discovery).toContain("Create a project without a transaction");
     expect(discovery).toContain("create its Safes and then launch");
@@ -215,7 +193,7 @@ describe("JB Center API", () => {
     for (const chain of ["eth", "op", "base", "arb", "sep", "opsep", "basesep", "arbsep"]) {
       const result = await app.request(`/inspect/${chain}/42`);
       expect(result.status).toBe(302);
-      expect(result.headers.get("location")).toBe(`${JUICESCAN}#${chain}:42`);
+      expect(result.headers.get("location")).toBe(`${JUICESCAN_URL}#${chain}:42`);
     }
     for (const path of ["/inspect/wrong/1", "/inspect/base/0", "/inspect/base/01", "/inspect/base/9007199254740992", "/inspect/base/1%23other", "/inspect/base/1e3"]) {
       const result = await app.request(path);
@@ -264,6 +242,9 @@ describe("JB Center API", () => {
       "https://homerun.money",
       "https://sticky.center",
       "https://beep.biz",
+      "https://market.chancedb.com",
+      "https://metalog.money",
+      "https://fairlun.ch",
       "https://api.signa.center",
     ]);
     const devOrigins = originsForEnvironment("dev");
@@ -627,6 +608,51 @@ describe("JB Center API", () => {
       expect(accepted.status).toBe(200);
       expect(accepted.headers.get("access-control-allow-origin")).toBe(origin);
       await expect(accepted.json()).resolves.toEqual({ jsonrpc: "2.0", id: 7, result: "0x1" });
+    }
+  });
+
+  it("gives only the published explorer the browser RPC budget without write or wallet trust", async () => {
+    const store = new MemoryStore();
+    const consume = vi.spyOn(store, "consumeRequest");
+    const app = createApp(store, {
+      rpc: {
+        supports: () => true,
+        request: async (_chainId, request) => ({ jsonrpc: "2.0", id: request.id, result: "0x1" }),
+      },
+    });
+    const origin = new URL(JUICESCAN_URL).origin;
+    const request = (value: string) => app.request("/v1/rpc/1", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId" }),
+    });
+    for (let index = 0; index < 600; index++) {
+      const response = await request(origin);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-ratelimit-limit")).toBe("600");
+    }
+    expect((await request(origin)).status).toBe(429);
+    expect(consume.mock.calls.some(([key]) => key === "rpc:site")).toBe(true);
+    // Another CID, an origin with a path, and another port never inherit the published CID's lane.
+    for (const other of ["https://bafy-other.eth.sucks", origin + "/", origin + ":8443"]) {
+      const response = await request(other);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-ratelimit-limit")).toBe("120");
+    }
+    // Public callers still share their per-IP lane; the explorer did not spend it.
+    for (let index = 3; index < 120; index++) expect((await request("https://unknown.example")).status).toBe(200);
+    expect((await request("https://unknown.example")).status).toBe(429);
+    for (const path of ["/v1/search", "/v1/intents", "/v1/pins/media"]) {
+      const response = await app.request(path, {
+        method: path === "/v1/search" ? "GET" : "POST",
+        headers: { "content-type": "application/json", origin },
+        ...(path === "/v1/search" ? {} : { body: "{}" }),
+      });
+      expect(response.status).toBe(403);
+      expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    }
+    for (const environment of ["production", "dev"]) {
+      expect(firstPartyForEnvironment(environment).some(application => application.origin === origin)).toBe(false);
     }
   });
 
@@ -1123,6 +1149,37 @@ describe("sponsored deploy requests", () => {
         })
       ).status,
     ).toBe(400);
+  });
+
+  it("keeps a failed chain that carries a bundle as it is and charges nothing for naming it", async () => {
+    const store = new MemoryStore();
+    const app = createApp(store, { sponsor });
+    const intent = (await (await publishWith(app, testnetEnvelope)).json()) as Intent;
+    const deploy = (target: ReturnType<typeof createApp>) =>
+      target.request(`/v1/intents/${intent.id}/deploy`, {
+        method: "POST",
+        headers: trusted,
+        body: JSON.stringify({ chainIds: [84532] }),
+      });
+    expect((await deploy(app)).status).toBe(202);
+    await store.claimQueuedDeploys(30, 10);
+    await store.updateDeploy(intent.id, 84532, { bundleUuid: "bundle-1" });
+    await store.updateDeploy(intent.id, 84532, { status: "failed", error: "bundle unresolved" });
+
+    // Relayr may yet execute the bundle, so the row is not asked for again: no budget check, no quota.
+    const tight = createApp(store, {
+      sponsor: { ...sponsor, policy: { ...sponsor.policy, dailyBudgetWei: 1n } },
+    });
+    expect((await deploy(tight)).status).toBe(200);
+    const again = await deploy(app);
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as { deploys: IntentDeploy[] }).deploys).toEqual([
+      expect.objectContaining({ chainId: 84532, status: "failed", bundleUuid: "bundle-1" }),
+    ]);
+    expect(
+      [...store.requests.entries()].find(([key]) => key.startsWith("deploy:"))?.[1],
+    ).toBe(1);
+    expect(sponsor.kick).toHaveBeenCalledTimes(1);
   });
 
   it("enforces the per-requester daily quota", async () => {

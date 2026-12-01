@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import {
+  MappableAsset,
   NATIVE_TOKEN,
+  USDC_ADDRESSES,
+  parseSuckerDeployerConfig,
   jb721TiersHookAbi,
   jb721TiersHookProjectDeployerAbi,
   jb721TiersHookStoreAbi,
@@ -16,23 +19,28 @@ import {
   revOwnerAbi,
 } from '@bananapus/nana-sdk-core';
 import {
-  build721PayMetadata,
+  BASE_CURRENCY_ETH,
+  NATIVE_TOKEN_CURRENCY_ID,
   buildAutoIssueTx,
   buildDeployRevnetTx,
+  buildOmnichainLaunchProjectTx,
   effectiveTierPrice,
   getAllRulesets,
   getCurrentRuleset,
   getProjectCreationFee,
   hasPermissions,
   v6Address,
+  type REVSuckerDeploymentConfig,
 } from '@bananapus/nana-sdk-core/v6';
 import {
   decodeFunctionData,
   encodeFunctionData,
   erc20Abi,
+  getAddress,
   getContractAddress,
   keccak256,
   parseAbi,
+  stringToHex,
   zeroAddress,
   zeroHash,
   type Abi,
@@ -40,8 +48,8 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
-import { DomainError } from '../domain/errors.js';
-import { jsonSafe } from '../domain/json.js';
+import { DomainError, publicError } from '../domain/errors.js';
+import { canonicalJson, jsonSafe } from '../domain/json.js';
 import {
   get721ShopSchema,
   getRevnetSchema,
@@ -49,7 +57,13 @@ import {
   prepare721LaunchSchema,
   prepareAdjustTiersSchema,
   prepareAutoIssueSchema,
+  prepareOmnichainLaunchSchema,
   prepareRevnetDeploySchema,
+  REVNET_OWNER_MINTING,
+  REVNET_START_LEAD_SECONDS,
+  revnetStartWarning,
+  suggestedRevnetStart,
+  suggestRevnetStartSchema,
   toDeploy721Hook,
   toPayHookRuleset,
   toRevConfig,
@@ -59,7 +73,7 @@ import {
   verify721Hook,
   type tierConfigSchema,
 } from '../domain/products.js';
-import { toTerminalConfig } from '../domain/rulesets.js';
+import { toRulesetConfig, toTerminalConfig } from '../domain/rulesets.js';
 import { resolveRouterTerminal } from '../domain/routing.js';
 import type {
   ChainId,
@@ -69,6 +83,7 @@ import type {
   RpcProvider,
   RpcSnapshot,
 } from '../domain/types.js';
+import { configurationWarnings, launchFollowUps } from './configuration.js';
 import { PaymentService } from './payments.js';
 import { deploymentAddresses } from './rollout.js';
 
@@ -76,6 +91,23 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const fail = (code: string, message: string): never => {
   throw new DomainError(code, message);
 };
+/** Sucker lanes come from the SDK registry before any read, so an unlinkable chain set fails fast. */
+function registryLanes<T>(
+  chainId: ChainId,
+  chainIds: readonly ChainId[],
+  bridge: string,
+  build: () => T,
+): T {
+  try {
+    return build();
+  } catch (error) {
+    throw new DomainError(
+      'SUCKER_LANE_UNAVAILABLE',
+      `Chains ${chainIds.join(', ')} cannot be linked with bridge "${bridge}": ${(error as Error).message}.`,
+      { details: { chainId, chainIds, bridge } },
+    );
+  }
+}
 type Shop = Awaited<ReturnType<typeof verify721Hook>>;
 const sources = [
   'juice-sdk-v4/packages/core/src/v6/nft.ts',
@@ -122,9 +154,12 @@ function prepared(
   };
 }
 
-/** Product adapters retain core route semantics and derive product identity from canonical on-chain records. */
+/** Product adapters retain core route semantics and derive product identity from canonical onchain records. */
 export class ProductService {
-  constructor(private readonly rpc: RpcProvider) {}
+  constructor(
+    private readonly rpc: RpcProvider,
+    private readonly planTtlSeconds: number,
+  ) {}
 
   private async code(client: PublicClient, addresses: Address[]) {
     await Promise.all(
@@ -137,6 +172,25 @@ export class ProductService {
           );
       }),
     );
+  }
+
+  /** Each sucker deployer must have code and be allowed by the canonical registry. */
+  private async requireSuckerDeployers(
+    client: PublicClient,
+    chainId: ChainId,
+    deployers: readonly Address[],
+  ) {
+    for (const deployer of deployers) {
+      await this.code(client, [deployer]);
+      const allowed = await client.readContract({
+        address: v6Address('JBSuckerRegistry', chainId),
+        abi: jbSuckerRegistryAbi,
+        functionName: 'suckerDeployerIsAllowed',
+        args: [deployer],
+      });
+      if (!allowed)
+        fail('SUCKER_DEPLOYER_NOT_ALLOWED', 'The sucker registry has not allowed this deployer.');
+    }
   }
 
   private async context(snapshot: RpcSnapshot, project: ProjectRef) {
@@ -316,7 +370,7 @@ export class ProductService {
   }
 
   async quote721Pay(raw: z.input<typeof pay721Schema>) {
-    return (await this.nftPay(raw)).summary;
+    return (await this.nftPay(raw, true)).summary;
   }
   async prepare721Pay(raw: z.input<typeof pay721Schema>): Promise<PlanDraft> {
     return this.nftPay(raw);
@@ -428,27 +482,34 @@ export class ProductService {
     };
   }
 
-  private async nftPay(raw: z.input<typeof pay721Schema>): Promise<PlanDraft> {
+  private async nftPay(raw: z.input<typeof pay721Schema>, quoteOnly = false): Promise<PlanDraft> {
     const input = pay721Schema.parse(raw);
     const snapshot = await this.rpc.snapshot(input.project.chainId);
     const { shop } = await this.shop(snapshot, input.project);
     if (!shop) fail('NO_721_SHOP', 'No active canonical NFT shop is registered for this project.');
     const verifiedShop = shop!;
-    const metadata = build721PayMetadata({
+    const purchase = {
       metadataIdTarget: verifiedShop.metadataIdTarget,
       tierIdsToMint: input.tierIds.map(BigInt),
       allowOverspending: input.allowOverspending,
-    });
+    };
     const payments = new PaymentService({
       snapshot: async () => snapshot,
       client: () => snapshot.client,
     });
-    const plan = await payments.prepareNftPay({ ...input, metadata }, verifiedShop.hook);
+    const plan = await payments.prepareNftPay(
+      { ...input, tiers: purchase },
+      verifiedShop.hook,
+      quoteOnly,
+    );
     const quote = plan.summary as {
       terminal: Address;
       hooks: Array<{ hook: Address; noop: boolean }>;
+      metadata: Hex;
       [key: string]: unknown;
     };
+    // The payment's own metadata: the tiers, with the buyback entry when skipSplits applies.
+    const { metadata } = quote;
     const destination = await this.nftDestination(snapshot, input, metadata, quote);
     const [accounting, prices, credits, flags, tiers] = await Promise.all([
       snapshot.client.readContract({
@@ -595,7 +656,14 @@ export class ProductService {
     };
   }
 
-  async getRevnet(raw: z.input<typeof getRevnetSchema>) {
+  /**
+   * REVOwner has no operator getter: the operator is whoever holds the full operator permission set.
+   * `findCandidates` lists addresses an index saw holding REVOwner permissions; each is proven here.
+   */
+  async getRevnet(
+    raw: z.input<typeof getRevnetSchema>,
+    findCandidates?: (owner: Address) => Promise<readonly string[]>,
+  ) {
     const input = getRevnetSchema.parse(raw);
     const snapshot = await this.rpc.snapshot(input.project.chainId);
     const context = await this.context(snapshot, input.project);
@@ -674,11 +742,7 @@ export class ProductService {
       },
       operator: input.operator
         ? { candidate: input.operator, isOperator: operator }
-        : {
-            status: 'unknown',
-            reason:
-              'REVOwner exposes an operator predicate, not an enumerable current-operator getter. Supply an operator candidate or inspect ReplaceOperator history.',
-          },
+        : await this.findOperator(snapshot.client, context.owner, input.project, findCandidates),
       cashOutDelay: {
         until: String(cashOutDelay),
         active: cashOutDelay > BigInt(snapshot.evidence.timestamp),
@@ -694,6 +758,7 @@ export class ProductService {
         stageTerms:
           'Immutable issuance, cut schedule, splitPercent and cashOutTaxRate. Current split recipients may change under operator permissions.',
         extraMetadataSuckerDeploymentBit: 2,
+        allowOwnerMinting: REVNET_OWNER_MINTING,
         denominators: {
           splitPercent: 10_000,
           splitRecipientPercent: 1_000_000_000,
@@ -703,6 +768,55 @@ export class ProductService {
       },
       evidence: [snapshot.evidence],
       sources,
+    };
+  }
+
+  private async findOperator(
+    client: PublicClient,
+    owner: Address,
+    project: ProjectRef,
+    findCandidates?: (owner: Address) => Promise<readonly string[]>,
+  ) {
+    const unknown = (reason: string, error?: ReturnType<typeof publicError>) => ({
+      status: 'unknown' as const,
+      reason,
+      ...(error ? { error } : {}),
+    });
+    if (!findCandidates)
+      return unknown(
+        'No indexer is configured to list candidates. Supply an operator candidate to check one address.',
+      );
+    let candidates: Address[];
+    try {
+      candidates = [
+        ...new Set((await findCandidates(owner)).map((item) => getAddress(item))),
+      ].filter((item) => item !== zeroAddress);
+    } catch (error) {
+      return unknown(
+        'The indexer could not list operator candidates. Supply an operator candidate to check one address.',
+        publicError(error),
+      );
+    }
+    const checks = await Promise.all(
+      candidates.map((candidate) =>
+        client.readContract({
+          address: owner,
+          abi: revOwnerAbi,
+          functionName: 'isOperatorOf',
+          args: [BigInt(project.projectId), candidate],
+        }),
+      ),
+    );
+    const verified = candidates.filter((_, i) => checks[i]);
+    if (!verified.length)
+      return unknown(
+        'No indexed candidate holds the operator permissions at this block. The role may have been relinquished, or the index may be behind. Supply an operator candidate to check one address.',
+      );
+    return {
+      status: 'verified' as const,
+      address: verified[0]!,
+      ...(verified.length > 1 ? { alsoVerified: verified.slice(1) } : {}),
+      source: 'Indexed candidates, each checked with REVOwner.isOperatorOf at this block.',
     };
   }
 
@@ -920,7 +1034,7 @@ export class ProductService {
         if (Number(context.decimals) !== decimals)
           fail(
             'TOKEN_DECIMALS_MISMATCH',
-            'An accounting context does not match the token’s on-chain decimals.',
+            'An accounting context does not match the token’s onchain decimals.',
           );
       }
       const rows = await Promise.all(
@@ -968,7 +1082,20 @@ export class ProductService {
       v6Address('JBMultiTerminal', input.chainId),
       v6Address('REVLoans', input.chainId),
     ]);
-    const fee = await getProjectCreationFee(snapshot.client, input.chainId);
+    const [fee, cashOutDelay] = await Promise.all([
+      getProjectCreationFee(snapshot.client, input.chainId),
+      snapshot.client.readContract({
+        address: deployer,
+        abi: revDeployerAbi,
+        functionName: 'CASH_OUT_DELAY',
+      }),
+    ]);
+    const startWarning = revnetStartWarning(
+      BigInt(input.config.stageConfigurations[0]!.startsAtOrAfter),
+      BigInt(snapshot.evidence.timestamp),
+      this.planTtlSeconds,
+      cashOutDelay,
+    );
     const priceChecks = await this.pricingChecks(
       snapshot,
       input.chainId,
@@ -980,16 +1107,13 @@ export class ProductService {
           : []),
       ],
     );
-    for (const config of input.suckerConfig.deployerConfigurations) {
-      await this.code(snapshot.client, [config.deployer]);
-      const allowed = await snapshot.client.readContract({
-        address: v6Address('JBSuckerRegistry', input.chainId),
-        abi: jbSuckerRegistryAbi,
-        functionName: 'suckerDeployerIsAllowed',
-        args: [config.deployer],
-      });
-      if (!allowed)
-        fail('SUCKER_DEPLOYER_NOT_ALLOWED', 'The sucker registry has not allowed this deployer.');
+    const suckerConfig = this.revnetSuckers(input);
+    await this.requireSuckerDeployers(
+      snapshot.client,
+      input.chainId,
+      suckerConfig.deployerConfigurations.map((config) => config.deployer),
+    );
+    for (const config of suckerConfig.deployerConfigurations) {
       if (
         config.mappings.some(
           (mapping) =>
@@ -1002,10 +1126,12 @@ export class ProductService {
         );
     }
     // Four-argument deployFor synthesizes an 18-decimal baseline shop. Require explicit pricing for other bases.
-    if (!input.tiered721Config && input.config.baseCurrency !== '1')
+    if (!input.tiered721Config && input.config.baseCurrency !== String(BASE_CURRENCY_ETH))
       fail(
         'EXPLICIT_NFT_PRICING_REQUIRED',
-        'Use the six-argument deployment with explicit tiered721Config pricing for a non-ETH base currency. The default store hardcodes 18 decimals.',
+        input.config.baseCurrency === String(NATIVE_TOKEN_CURRENCY_ID)
+          ? `Use baseCurrency ${BASE_CURRENCY_ETH} for ETH. ${NATIVE_TOKEN_CURRENCY_ID} is native ETH's accounting currency, not its issuance currency.`
+          : `Without tiered721Config, baseCurrency must be ${BASE_CURRENCY_ETH} (ETH): the default NFT store prices in baseCurrency with 18 decimals. For another base currency, pass tiered721Config with explicit pricing.`,
       );
     if (input.tiered721Config) {
       const baseline = input.tiered721Config.baseline721HookConfiguration;
@@ -1021,7 +1147,7 @@ export class ProductService {
         decimals: Number(c.decimals),
         currency: Number(c.currency),
       })),
-      suckerConfig: toRevSucker(input.suckerConfig),
+      suckerConfig,
       creationFee: fee,
       ...(input.tiered721Config
         ? {
@@ -1052,16 +1178,259 @@ export class ProductService {
         ),
       ],
       evidence: [snapshot.evidence],
-      summary: { operation: 'revnet_deploy', ...input, creationFee: String(fee), priceChecks },
+      summary: {
+        operation: 'revnet_deploy',
+        ...input,
+        suckerConfig: jsonSafe(suckerConfig),
+        creationFee: String(fee),
+        priceChecks,
+      },
       warnings: [
         'One chain is prepared per request. Repeat identical immutable config, salts, absolute stage times, all chains’ auto-issuance rows, and transaction sender on every target chain; project IDs can differ.',
         'Stage economics and initial accounting contexts are immutable. Local sucker creation does not establish remote deployment, bridge mapping readiness or cross-chain settlement.',
         'Creation fee is exact and specific to this chain and snapshot. Reprepare if it changes.',
+        ...(startWarning ? [startWarning] : []),
         ...(same(input.config.operator, zeroAddress)
           ? ['The operator is zero: operator powers are permanently relinquished at launch.']
           : []),
-        'The four-argument overload also deploys a default NFT store. Collection supply and metadata configurations are per-chain.',
+        ...(input.config.description.uri === ''
+          ? [
+              'description.uri is empty, so the revnet has no name. After launch, the operator can set a pinned URI with jb_prepare_set_project_uri.',
+            ]
+          : []),
+        input.tiered721Config
+          ? 'The NFT store comes from tiered721Config. Collection supply and metadata configurations are per-chain.'
+          : 'Without tiered721Config, the four-argument overload also deploys a default NFT store. Collection supply and metadata configurations are per-chain.',
       ],
+    };
+  }
+
+  /** Explicit suckerConfig, or the registry lanes to every other chain, mapping native ETH and USDC when accepted. */
+  private revnetSuckers(
+    input: z.output<typeof prepareRevnetDeploySchema>,
+  ): REVSuckerDeploymentConfig {
+    if (input.suckerConfig) return toRevSucker(input.suckerConfig);
+    const { chainId, chainIds = [chainId], bridge = 'ccip' } = input;
+    if (chainIds.length === 1) return { salt: zeroHash, deployerConfigurations: [] };
+    const accepts = (token: string | undefined) =>
+      !!token && input.accountingContexts.some((context) => same(context.token, token));
+    const assets = [
+      ...(accepts(NATIVE_TOKEN) ? [MappableAsset.NATIVE] : []),
+      ...(accepts(USDC_ADDRESSES[chainId]) ? [MappableAsset.USDC] : []),
+    ];
+    if (!assets.length)
+      fail(
+        'SUCKER_TOKEN_NOT_BRIDGEABLE',
+        'Registry suckers map native ETH and USDC, and this revnet accepts neither. Pass an explicit suckerConfig.',
+      );
+    const lanes = (chain: ChainId) =>
+      registryLanes(
+        chain,
+        chainIds,
+        bridge,
+        () =>
+          parseSuckerDeployerConfig(chain, chainIds, assets, {
+            salt: input.config.description.salt,
+            version: 6,
+            bridge,
+          }) as REVSuckerDeploymentConfig,
+      );
+    // Every chain's lanes must exist before any chain deploys, or the first deploy strands the rest.
+    for (const other of chainIds) if (other !== chainId) lanes(other);
+    return lanes(chainId);
+  }
+
+  /** One shared first-stage start for a multi-chain revnet launch, from each chain's latest block. */
+  async suggestRevnetStart(raw: z.input<typeof suggestRevnetStartSchema>) {
+    const input = suggestRevnetStartSchema.parse(raw);
+    const reads = await Promise.all(
+      input.chainIds.map(async (chainId) => {
+        const snapshot = await this.rpc.snapshot(chainId);
+        const cashOutDelay = await snapshot.client.readContract({
+          address: v6Address('REVDeployer', chainId),
+          abi: revDeployerAbi,
+          functionName: 'CASH_OUT_DELAY',
+        });
+        return { evidence: snapshot.evidence, cashOutDelay };
+      }),
+    );
+    const now = reads.reduce(
+      (latest, read) =>
+        BigInt(read.evidence.timestamp) > latest ? BigInt(read.evidence.timestamp) : latest,
+      BigInt(Math.floor(Date.now() / 1000)),
+    );
+    const start = suggestedRevnetStart(now);
+    return {
+      startsAtOrAfter: start.toString(),
+      signBy: new Date(Number(start) * 1000).toISOString(),
+      basis: {
+        now: now.toString(),
+        leadSeconds: REVNET_START_LEAD_SECONDS,
+      },
+      cashOutDelaySeconds: Object.fromEntries(
+        input.chainIds.map((chainId, i) => [chainId, reads[i]!.cashOutDelay.toString()]),
+      ),
+      rule: 'REVDeployer: a deploy that lands after the first stage start blocks ordinary cash outs and loans on that chain until deploy time + CASH_OUT_DELAY. A deploy at or before the start has no delay.',
+      next: 'Use this value as stageConfigurations[0].startsAtOrAfter on every chain, prepare every chain now with jb_prepare_revnet_deploy, and have all of them land before signBy. If signing slips past it, call again and re-prepare every chain: the start is part of the config hash.',
+      evidence: reads.map((read) => read.evidence),
+    };
+  }
+
+  async prepareOmnichainLaunch(
+    raw: z.input<typeof prepareOmnichainLaunchSchema>,
+  ): Promise<PlanDraft> {
+    const input = prepareOmnichainLaunchSchema.parse(raw);
+    const contexts = input.terminalConfigurations.flatMap((t) => t.accountingContextsToAccept);
+    // Same asset choice as juicebox.money: map native ETH when accepted; other terminal tokens stay local.
+    const assets = contexts.some((c) => same(c.token, NATIVE_TOKEN)) ? [MappableAsset.NATIVE] : [];
+    const deploy721Config = input.deployTiersHookConfig && {
+      deployTiersHookConfig: toDeploy721Hook(input.deployTiersHookConfig),
+      useDataHookForCashOut: input.useDataHookForCashOut,
+      salt: input.salt,
+    };
+    if (input.deployTiersHookConfig)
+      this.validateInitialTiers(input.deployTiersHookConfig.tiersConfig.tiers);
+    const requests = input.chainIds.map((chainId) =>
+      registryLanes(chainId, input.chainIds, input.bridge, () =>
+        buildOmnichainLaunchProjectTx({
+          chainId,
+          chainIds: input.chainIds,
+          owner: input.owner,
+          projectUri: input.projectUri,
+          rulesetConfigurations: input.rulesetConfigurations.map(toRulesetConfig),
+          terminalConfigurations: input.terminalConfigurations.map(toTerminalConfig),
+          memo: input.memo,
+          creationFee: 0n,
+          salt: input.salt,
+          assets,
+          bridge: input.bridge,
+          ...(deploy721Config ? { deploy721Config } : {}),
+        }),
+      ),
+    );
+    const tokens = contexts.map((c) => c.token).filter((token) => !same(token, NATIVE_TOKEN));
+    const chains = await Promise.all(
+      requests.map(async (request) => {
+        const { chainId } = request;
+        const snapshot = await this.rpc.snapshot(chainId);
+        const deployer = v6Address('JBOmnichainDeployer', chainId);
+        await this.code(snapshot.client, [
+          deployer,
+          v6Address('JBProjects', chainId),
+          v6Address('JBController', chainId),
+          v6Address('JBSuckerRegistry', chainId),
+          v6Address('JB721TiersHookDeployer', chainId),
+          ...input.terminalConfigurations.map((t) => t.terminal),
+          ...tokens,
+          ...(input.deployTiersHookConfig &&
+          !same(input.deployTiersHookConfig.tokenUriResolver, zeroAddress)
+            ? [input.deployTiersHookConfig.tokenUriResolver]
+            : []),
+        ]);
+        const [registry, controller, fee] = await Promise.all([
+          snapshot.client.readContract({
+            address: deployer,
+            abi: jbOmnichainDeployerAbi,
+            functionName: 'SUCKER_REGISTRY',
+          }),
+          snapshot.client.readContract({
+            address: deployer,
+            abi: jbOmnichainDeployerAbi,
+            functionName: 'CONTROLLER',
+          }),
+          getProjectCreationFee(snapshot.client, chainId),
+        ]);
+        if (
+          !same(registry, v6Address('JBSuckerRegistry', chainId)) ||
+          !same(controller, v6Address('JBController', chainId))
+        )
+          fail(
+            'INVALID_OMNICHAIN_DEPLOYER',
+            `The omnichain deployer on chain ${chainId} does not use the canonical controller and sucker registry.`,
+          );
+        const suckers = request.args[request.args.length - 1] as {
+          deployerConfigurations: readonly { deployer: Address }[];
+        };
+        await this.requireSuckerDeployers(
+          snapshot.client,
+          chainId,
+          suckers.deployerConfigurations.map((config) => config.deployer),
+        );
+        const pricingChecks = await this.pricingChecks(snapshot, chainId, contexts, [
+          ...input.rulesetConfigurations.map((r) => r.metadata.baseCurrency),
+          ...(input.deployTiersHookConfig
+            ? [input.deployTiersHookConfig.tiersConfig.currency]
+            : []),
+        ]);
+        const call = prepared(
+          chainId,
+          deployer,
+          jbOmnichainDeployerAbi,
+          'launchProjectFor',
+          request.args,
+          `Launch the linked project on chain ${chainId}`,
+          fee,
+        );
+        return { snapshot, call, fee, pricingChecks, lanes: suckers.deployerConfigurations };
+      }),
+    );
+    // Every argument but the per-lane sucker deployers must match, so one hash covers all chains.
+    const commitments = chains.map(({ call }) => {
+      const args = call.decoded.args as unknown[];
+      const suckers = args[args.length - 1] as { salt: string };
+      return keccak256(
+        stringToHex(
+          canonicalJson({ account: input.account, args: [...args.slice(0, -1), suckers.salt] }),
+        ),
+      );
+    });
+    if (new Set(commitments).size !== 1)
+      fail('OMNICHAIN_MISMATCH', 'The prepared chains do not share identical launch arguments.');
+    const warnings = configurationWarnings(input.chainIds[0]!, input.rulesetConfigurations, {
+      omnichainDeployer: true,
+    }).filter((warning) => !warning.startsWith('This action configures one chain only.'));
+    warnings.unshift(
+      'Sign every step from the same account. Each step is one chain; project IDs can differ by chain.',
+    );
+    if (input.rulesetConfigurations[0]!.mustStartAtOrAfter === '0')
+      warnings.push(
+        'mustStartAtOrAfter is 0, so each chain starts when its step executes. Set one absolute start to align cycles.',
+      );
+    warnings.push(
+      'JBOmnichainDeployer becomes each ruleset’s data hook and always deploys an NFT collection. A dataHook you set runs behind it. jb_prepare_ruleset_change queues later rulesets through JBOmnichainDeployer.queueRulesetsOf, which keeps this wiring.',
+      'Local suckers do not prove the remote side launched. Verify every chain.',
+      'Creation fees are exact per chain and block. Reprepare if one changes.',
+      ...launchFollowUps(input.projectUri),
+    );
+    if (!same(input.owner, input.account))
+      warnings.push('The signer is not the owner. Naming an owner is not proof the owner agreed.');
+    return {
+      operation: 'omnichain_launch',
+      account: input.account,
+      calls: chains.map(({ call }) => call),
+      evidence: chains.map(({ snapshot }) => snapshot.evidence),
+      summary: {
+        operation: 'omnichain_launch',
+        commitment: {
+          hash: commitments[0],
+          covers:
+            'keccak256 of canonical JSON {account, args}: every launchProjectFor argument, with the sucker configuration reduced to its salt. Identical on every step.',
+        },
+        account: input.account,
+        owner: input.owner,
+        salt: input.salt,
+        bridge: input.bridge,
+        chains: chains.map(({ call, fee, pricingChecks, lanes }, step) => ({
+          step,
+          chainId: call.chainId,
+          creationFee: String(fee),
+          suckerDeployers: jsonSafe(lanes),
+          pricingChecks,
+        })),
+        projectIdResolution:
+          'Read JBProjects.Create logs after each receipt; IDs are not predicted and can differ by chain.',
+      },
+      warnings,
     };
   }
 
@@ -1181,9 +1550,10 @@ export class ProductService {
       },
       warnings: [
         'NFT supply and economics are specific to this chain. Project and collection addresses become authoritative only after canonical deployment events and state verification.',
-        'The project deployer always enables its new hook for payments; useDataHookForCashOut controls NFT-based cash-out behavior independently.',
+        'The project deployer always enables its new hook for payments; useDataHookForCashOut controls NFT-based cash out behavior independently.',
         'Project owner powers are exactly the reviewed ruleset flags. Future ruleset changes may replace the active NFT hook.',
         'Creation fee and default price feeds are block-specific observations; reprepare if they change.',
+        ...launchFollowUps(input.projectUri),
       ],
     };
   }

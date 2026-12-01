@@ -2,59 +2,33 @@ import { randomUUID } from "node:crypto";
 import type { MiddlewareHandler } from "hono";
 import type { JbcenterEnv } from "./types.js";
 
-type RecoveryTask = "nonce_cleanup" | "rate_limit_cleanup" | "transactions" | "user_operations";
-
 export class Metrics {
   private requests = new Map<string, number>();
   private durationMs = 0;
   private inFlight = 0;
-  private recovery = new Map<RecoveryTask, {
-    completedAt: number;
-    failures: number;
-    totalFailures: number;
-    runs: number;
-    oldestPendingAt: number;
-  }>();
-
   private sponsor = { bundles: 0, paymentsWei: 0n, failures: 0 };
+  private chat = { requests: 0, denials: 0, toolCalls: 0, inputTokens: 0, outputTokens: 0, refusals: 0, errors: 0, left: 0 };
+
+  /** The homepage chat spends model money; counts only, never what was asked or answered. */
+  observeChat(event: { denied: true } | { reason: string; toolCalls: number; inputTokens: number; outputTokens: number }): void {
+    if ("denied" in event) {
+      this.chat.denials += 1;
+      return;
+    }
+    this.chat.requests += 1;
+    this.chat.toolCalls += event.toolCalls;
+    this.chat.inputTokens += event.inputTokens;
+    this.chat.outputTokens += event.outputTokens;
+    if (event.reason === "refusal") this.chat.refusals += 1;
+    if (event.reason === "gone") this.chat.left += 1;
+    if (event.reason === "error") this.chat.errors += 1;
+  }
 
   /** Sponsored deploys move real money; only aggregate counts are exported. */
   observeSponsorEvent(event: { event: string; wei?: string }): void {
     if (event.event === "bundle") this.sponsor.bundles += 1;
     if (event.event === "payment") this.sponsor.paymentsWei += BigInt(event.wei ?? "0");
     if (event.event === "failed") this.sponsor.failures += 1;
-  }
-
-  startRestRecovery(): void {
-    for (const task of ["nonce_cleanup", "rate_limit_cleanup", "transactions", "user_operations"] as const) {
-      this.recovery.set(task, { completedAt: 0, failures: 0, totalFailures: 0, runs: 0, oldestPendingAt: 0 });
-    }
-  }
-
-  /** Only aggregate counts leave the worker; upstream errors can contain signed bytes or secrets. */
-  async observeRestRecovery(task: RecoveryTask, work: () => Promise<{
-    failures: number;
-    oldestPendingAt?: number | null;
-  }>): Promise<void> {
-    const state = this.recovery.get(task)!;
-    let failures: number;
-    try {
-      const result = await work();
-      failures = result.failures;
-      state.oldestPendingAt = (result.oldestPendingAt ?? 0) / 1000;
-    } catch {
-      failures = 1;
-      // Keep the previous sample when no new page was observed.
-    }
-    state.completedAt = Date.now() / 1000;
-    state.failures = failures;
-    state.totalFailures += failures;
-    state.runs += 1;
-    if (failures) {
-      console.error(JSON.stringify({
-        level: "error", service: "rest", code: "MAINTENANCE_UNAVAILABLE", task, failures,
-      }));
-    }
   }
 
   middleware(): MiddlewareHandler<JbcenterEnv> {
@@ -84,7 +58,6 @@ export class Metrics {
               ...(c.get("errorCode") ? { code: c.get("errorCode") } : {}),
               ...(c.get("errorDetail") ? { detail: c.get("errorDetail") } : {}),
               durationMs: Math.round(elapsed * 100) / 100,
-              ...(c.get("authMs") !== undefined ? { authMs: c.get("authMs") } : {}),
               client: c.get("client") ?? null,
               region: process.env.RAILWAY_REPLICA_REGION ?? null,
               replica: process.env.RAILWAY_REPLICA_ID ?? null,
@@ -112,21 +85,10 @@ export class Metrics {
       `jbcenter_sponsor_payments_wei_total ${this.sponsor.paymentsWei}`,
       "# TYPE jbcenter_sponsor_failures_total counter",
       `jbcenter_sponsor_failures_total ${this.sponsor.failures}`,
-      "# TYPE jbcenter_rest_recovery_last_completed_timestamp_seconds gauge",
-      ...[...this.recovery].map(([task, state]) =>
-        `jbcenter_rest_recovery_last_completed_timestamp_seconds{task="${task}"} ${state.completedAt}`),
-      "# TYPE jbcenter_rest_recovery_last_failures gauge",
-      ...[...this.recovery].map(([task, state]) =>
-        `jbcenter_rest_recovery_last_failures{task="${task}"} ${state.failures}`),
-      "# TYPE jbcenter_rest_recovery_failures_total counter",
-      ...[...this.recovery].map(([task, state]) =>
-        `jbcenter_rest_recovery_failures_total{task="${task}"} ${state.totalFailures}`),
-      "# TYPE jbcenter_rest_recovery_runs_total counter",
-      ...[...this.recovery].map(([task, state]) =>
-        `jbcenter_rest_recovery_runs_total{task="${task}"} ${state.runs}`),
-      "# TYPE jbcenter_rest_recovery_sample_oldest_pending_timestamp_seconds gauge",
-      ...[...this.recovery].map(([task, state]) =>
-        `jbcenter_rest_recovery_sample_oldest_pending_timestamp_seconds{task="${task}"} ${state.oldestPendingAt}`),
+      ...Object.entries({ requests: this.chat.requests, budget_denials: this.chat.denials, tool_calls: this.chat.toolCalls,
+        input_tokens: this.chat.inputTokens, output_tokens: this.chat.outputTokens, refusals: this.chat.refusals, provider_errors: this.chat.errors, visitor_left: this.chat.left,
+      }).flatMap(([name, count]) => [`# TYPE jbcenter_chat_${name}_total counter`, `jbcenter_chat_${name}_total ${count}`]),
+
     ];
     return `${lines.join("\n")}\n`;
   }
