@@ -15,6 +15,7 @@ afterEach(() => { vi.unstubAllGlobals(); readProject.mockClear(); });
 async function checkPng(response: Response) {
   expect(response.status).toBe(200);
   expect(response.headers.get("content-type")).toBe("image/png");
+  expect(response.headers.get("cache-control")).toMatch(/^public, max-age=\d+$/);
   const bytes = Buffer.from(await response.arrayBuffer());
   expect(bytes.subarray(1, 4).toString()).toBe("PNG");
   expect([bytes.readUInt32BE(16), bytes.readUInt32BE(20)]).toEqual([1200, 630]);
@@ -33,7 +34,9 @@ describe("public social previews", () => {
     const twitter = await app.request("/inspect", bot);
     expect(human.headers.get("location")).toBe(JUICESCAN_URL);
     expect(human.headers.get("vary")).toBe("User-Agent");
+    expect(human.headers.get("cache-control")).toBe("private, no-store");
     expect(twitter.headers.get("vary")).toBe("User-Agent");
+    expect(twitter.headers.get("cache-control")).toBe("private, no-store");
     expect(await twitter.text()).toContain('property="og:image" content="https://juicebox.center/inspect/card.png"');
   });
 
@@ -43,10 +46,12 @@ describe("public social previews", () => {
     expect(human.status).toBe(302);
     expect(human.headers.get("location")).toBe(JUICESCAN_URL + "#base:4");
     expect(human.headers.get("vary")).toBe("User-Agent");
+    expect(human.headers.get("cache-control")).toBe("private, no-store");
     expect(readProject).not.toHaveBeenCalled();
     const twitter = await app.request(path, bot);
     expect(twitter.status).toBe(200);
     expect(twitter.headers.get("vary")).toBe("User-Agent");
+    expect(twitter.headers.get("cache-control")).toBe("private, no-store");
     expect(twitter.headers.get("location")).toBeNull();
     expect(readProject).toHaveBeenCalledWith(8453, 4, expect.any(AbortSignal));
     const html = await twitter.text();
@@ -68,7 +73,9 @@ describe("public social previews", () => {
 
   it("keeps the correct project link and identity when the indexer is unavailable", async () => {
     readProject.mockRejectedValueOnce(new Error("offline"));
-    expect(await (await app.request("/inspect/arb/1", bot)).text()).toContain("Project #1 on Arbitrum");
+    const fallback = await app.request("/inspect/arb/1", bot);
+    expect(fallback.headers.get("cache-control")).toBe("private, no-store");
+    expect(await fallback.text()).toContain("Project #1 on Arbitrum");
     expect((await app.request("/inspect/base/01/card.png", bot)).status).toBe(400);
     expect((await app.request("/inspect/404/1", bot)).status).toBe(400);
   });

@@ -7,7 +7,8 @@ import { INSPECT_CHAINS, JUICESCAN_URL } from "./directory.js";
 const ORIGIN = "https://juicebox.center";
 export const CENTER_DESCRIPTION = "Apps, guides and tools for Juicebox V6.";
 const EXPLORER_DESCRIPTION = "Explore projects on Juicebox V6.";
-const cache = "public, max-age=300";
+// The edge can reuse a browser redirect for crawlers even with Vary: User-Agent.
+const navigationCache = "private, no-store";
 const bots = /bot\b|bot[-_/]|crawler|spider|facebookexternalhit|meta-external|whatsapp|skypeuripreview|embedly|iframely|imessagepreview/i;
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const MAX_CARD_BYTES = 2 * 1024 * 1024;
@@ -110,7 +111,7 @@ export function mountShare(app: Hono<any>, readProject?: ReadShareProject) {
   });
   app.get("/inspect", c => {
     c.header("Vary", "User-Agent");
-    c.header("Cache-Control", cache);
+    c.header("Cache-Control", navigationCache);
     return bots.test(c.req.header("User-Agent") ?? "")
       ? preview(c, "Juicescan", EXPLORER_DESCRIPTION, "/inspect", "/inspect/card.png", JUICESCAN_URL)
       : c.redirect(JUICESCAN_URL, 302);
@@ -119,11 +120,10 @@ export function mountShare(app: Hono<any>, readProject?: ReadShareProject) {
     const ref = projectRef(c);
     if (!ref) return invalid(c);
     c.header("Vary", "User-Agent");
-    c.header("Cache-Control", cache);
+    c.header("Cache-Control", navigationCache);
     const destination = `${JUICESCAN_URL}#${ref.slug}:${ref.projectId}`;
     if (!bots.test(c.req.header("User-Agent") ?? "")) return c.redirect(destination, 302);
     const data = await identity(ref.chainId, ref.projectId);
-    if (!data) c.header("Cache-Control", "public, max-age=30");
     const label = `Project #${ref.projectId} on ${ref.name}`;
     const name = clean(data?.name, 100);
     const description = clean(data?.projectTagline, 220) || clean(data?.description, 220) || `${label}. ${EXPLORER_DESCRIPTION}`;
