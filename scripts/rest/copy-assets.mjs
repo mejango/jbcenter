@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 for (const [from, to] of [
+  ["src/share-assets", "dist/src/share-assets"],
   ["src/db/migrations", "dist/src/db/migrations"],
   ["src/rest/contracts/data", "dist/src/rest/contracts/data"],
   [".generated/rest", "dist/.generated/rest"],

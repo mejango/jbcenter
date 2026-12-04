@@ -1,3 +1,4 @@
+import type { ReadShareProject } from "../share.js";
 import { readFile } from "node:fs/promises";
 import type { Hono } from "hono";
 import type { JbcenterEnv } from "../types.js";
@@ -23,6 +24,7 @@ export const REST_DOCUMENTS = [
 ] as const;
 
 export interface RestSite {
+  readShareProject?: ReadShareProject;
   app: ReturnType<typeof createRestApp>;
   audience: string;
   docsScript: string;

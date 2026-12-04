@@ -1,4 +1,4 @@
-import { createProtocolOperations, type Config, type Services } from "@juicebox/mcp/host";
+import { createProtocolOperations, withRequestBudget, type Config, type Services } from "@juicebox/mcp/host";
 import type { Store } from "../store.js";
 import type { RpcUpstreams } from "../rpc.js";
 import { createRestApp } from "./app.js";
@@ -58,6 +58,8 @@ export async function createRestRuntime(options: {
   cleanup.unref();
   return {
     site: {
+      readShareProject: (chainId, projectId, signal) => withRequestBudget(
+        () => options.services.bendystraw.getProject({ chainId, projectId }), signal, 1),
       app: createRestApp({ quota: options.store, contracts, protocol, indexer, operations, omnichain, rpc, openapi }),
       audience,
       docsHtml: apiDocsPage(openapi, docsAssetNames(assets.docsScript)),

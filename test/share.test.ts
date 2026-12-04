@@ -1,0 +1,110 @@
+import { Hono } from "hono";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Buffer } from "node:buffer";
+import { JUICESCAN_URL } from "../src/directory.js";
+import { HOMEPAGE_HTML } from "../src/homepage.js";
+import { mountShare } from "../src/share.js";
+
+const readProject = vi.fn(async () => ({ name: 'Pool <"4">', projectTagline: 'Support & build', description: null }));
+const app = new Hono();
+mountShare(app, readProject);
+const bot = { headers: { "User-Agent": "Twitterbot/1.0" } };
+beforeEach(() => { vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 }))); });
+afterEach(() => { vi.unstubAllGlobals(); readProject.mockClear(); });
+
+async function checkPng(response: Response) {
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("image/png");
+  const bytes = Buffer.from(await response.arrayBuffer());
+  expect(bytes.subarray(1, 4).toString()).toBe("PNG");
+  expect([bytes.readUInt32BE(16), bytes.readUInt32BE(20)]).toEqual([1200, 630]);
+  return bytes;
+}
+
+describe("public social previews", () => {
+  it("exposes the branded 1200 by 630 home images and browser destinations", async () => {
+    const center = await checkPng(await app.request("/share/center.png"));
+    const explorer = await checkPng(await app.request("/inspect/card.png"));
+    expect(center.equals(explorer)).toBe(false);
+    expect(HOMEPAGE_HTML).toContain('property="og:image" content="https://juicebox.center/share/center.png"');
+    expect(HOMEPAGE_HTML).toContain('content="summary_large_image"');
+    const human = await app.request("/inspect");
+    const twitter = await app.request("/inspect", bot);
+    expect(human.headers.get("location")).toBe(JUICESCAN_URL);
+    expect(human.headers.get("vary")).toBe("User-Agent");
+    expect(twitter.headers.get("vary")).toBe("User-Agent");
+    expect(await twitter.text()).toContain('property="og:image" content="https://juicebox.center/inspect/card.png"');
+  });
+
+  it.each(["base", "8453"])("serves escaped chain-local previews and navigates the same %s URL for humans", async chain => {
+    const path = `/inspect/${chain}/4`;
+    const human = await app.request(path);
+    expect(human.status).toBe(302);
+    expect(human.headers.get("location")).toBe(JUICESCAN_URL + "#base:4");
+    expect(human.headers.get("vary")).toBe("User-Agent");
+    expect(readProject).not.toHaveBeenCalled();
+    const twitter = await app.request(path, bot);
+    expect(twitter.status).toBe(200);
+    expect(twitter.headers.get("vary")).toBe("User-Agent");
+    expect(twitter.headers.get("location")).toBeNull();
+    expect(readProject).toHaveBeenCalledWith(8453, 4, expect.any(AbortSignal));
+    const html = await twitter.text();
+    expect(html).toContain("Pool &lt;&quot;4&quot;&gt; | Juicescan");
+    expect(html).toContain("Support &amp; build");
+    expect(html).toContain('property="og:image" content="https://juicebox.center/inspect/8453/4/card.png"');
+  });
+
+  it("uses the renderer’s resolved project metadata when the indexer has no project name", async () => {
+    const fetcher = vi.fn(async () => Response.json({ name: "Banny Network", tagline: "There are Bannys among us." }));
+    vi.stubGlobal("fetch", fetcher);
+    const html = await (await app.request("/inspect/base/4", bot)).text();
+    expect(html).toContain('property="og:title" content="Banny Network | Juicescan"');
+    expect(html).toContain('name="twitter:description" content="There are Bannys among us."');
+    expect(fetcher).toHaveBeenCalledWith(new URL("https://juicebox.money/api/project-og/8453/4?site=juicescan&format=json"),
+      expect.objectContaining({ redirect: "manual" }));
+    expect(readProject).not.toHaveBeenCalled();
+  });
+
+  it("keeps the correct project link and identity when the indexer is unavailable", async () => {
+    readProject.mockRejectedValueOnce(new Error("offline"));
+    expect(await (await app.request("/inspect/arb/1", bot)).text()).toContain("Project #1 on Arbitrum");
+    expect((await app.request("/inspect/base/01/card.png", bot)).status).toBe(400);
+    expect((await app.request("/inspect/404/1", bot)).status).toBe(400);
+  });
+
+  it("bounds and shares index reads while direct navigation remains immediate", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const slow = vi.fn(async () => { await gate; return null; });
+    const local = new Hono();
+    mountShare(local, slow);
+    const pending = Array.from({ length: 8 }, (_, i) => local.request(`/inspect/base/${i + 1}`, bot));
+    const duplicate = local.request("/inspect/8453/1", bot);
+    const extra = await local.request("/inspect/8453/9", bot);
+    expect(await extra.text()).toContain("Project #9 on Base");
+    expect((await local.request("/inspect/8453/9")).status).toBe(302);
+    expect(slow).toHaveBeenCalledTimes(8);
+    release();
+    await Promise.all([...pending, duplicate]);
+  });
+
+  it("returns raster bytes only and serves a briefly cached local fallback when the renderer fails", async () => {
+    const branded = await (await app.request("/share/center.png")).arrayBuffer();
+    const fallback = await (await app.request("/inspect/card.png")).arrayBuffer();
+    const upstream = vi.fn(async () => new Response(branded, { headers: { "Content-Type": "image/png" } }));
+    vi.stubGlobal("fetch", upstream);
+    const url = "/inspect/base/4/card.png";
+    expect((await checkPng(await app.request(url))).equals(Buffer.from(branded))).toBe(true);
+    expect(upstream).toHaveBeenCalledWith("https://juicebox.money/api/project-og/8453/4?site=juicescan", expect.objectContaining({ redirect: "error" }));
+    for (const response of [
+      new Response("<svg/>", { headers: { "Content-Type": "image/png" } }),
+      new Response("denied", { status: 403 }),
+      new Response(branded, { headers: { "Content-Type": "image/png", "Content-Length": "9999999" } }),
+    ]) {
+      upstream.mockResolvedValueOnce(response);
+      const result = await app.request(url);
+      expect(result.headers.get("cache-control")).toContain("max-age=30");
+      expect((await checkPng(result)).equals(Buffer.from(fallback))).toBe(true);
+    }
+  });
+});
