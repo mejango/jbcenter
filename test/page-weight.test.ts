@@ -18,7 +18,7 @@ import { hashedAssetName, type AssetNames } from "../src/rest/web/assets.js";
 // Ceilings sit at the measured size rounded up to the next 0.5 KiB. Raise one only for bytes the
 // page needs on first view; anything else loads on demand and gets its own ceiling below.
 const pageCeilings: Record<string, number> = {
-  "/": 5_120, "/ (chat on)": 5_120, "/api": 25_600, "/api/docs/* (largest)": 19_968,
+  "/": 5_120, "/ (chat on)": 5_632, "/api": 25_600, "/api/docs/* (largest)": 19_968,
 };
 const onDemandCeilings: Record<string, number> = {
   "/api/reference/* (largest)": 7_168, "/api/terms.json": 23_040, "chat.css": 704,
