@@ -1,3 +1,4 @@
+import { CENTER_DESCRIPTION, shareTags } from "./share.js";
 import { assetHref, hashedAssetName } from "./rest/web/assets.js";
 import { CHAT_CSS, CHAT_FIRST_VIEW_CSS } from "./chat/web/chat.css.js";
 import { BRAND_CSS, BRAND_ICON, FAVICON_LINK, FAVICON_SVG } from "./branding.js";
@@ -142,6 +143,7 @@ export function homepageHtml(chat?: ChatPage): string {
   <meta name="description" content="The directory for Juicebox V6: apps, guides, APIs, agent tools, audits, and source.">
   <meta name="theme-color" content="#f5f4ef">
   <title>Juicebox Center</title>
+  ${shareTags("Juicebox Center", "Juicebox Center", CENTER_DESCRIPTION, "/", "/share/center.png")}
   ${FAVICON_LINK}
   <link rel="canonical" href="https://juicebox.center/">
   <link rel="alternate" type="text/markdown" href="/llms.txt" title="This directory as text">

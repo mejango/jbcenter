@@ -13,7 +13,7 @@ const before = JSON.parse(readFileSync(new URL("./fixtures/homepage-chat-off.sha
 const page = { boot: "/* boot */", main: "/* chat */" };
 
 describe("homepage with chat off", () => {
-  it("is byte-identical to the directory page before chat existed", () => {
+  it("matches the reviewed directory-only document and assets", () => {
     expect(sha(HOMEPAGE_HTML)).toBe(before.html);
     expect(sha(homepageHtml())).toBe(before.html);
     expect(sha(JSON.stringify(HOMEPAGE_HEADERS))).toBe(before.headers);

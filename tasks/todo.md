@@ -216,3 +216,18 @@ Shared resources: /Users/jango/Documents/jb/v6/evm/AGENTS.md, /Users/jango/Docum
 - Merged origin/main f059c0e without rebasing. app.ts combined cleanly and was reviewed: only read RPC and exact JSON/image pin routes admit public origins; Safe remains trusted-only with independent budgets. Resolved the task-journal conflict by preserving both records. Added an explicit IPFS-origin Safe refusal assertion.
 - Focused app/IPFS/Safe/RPC tests passed132; server tests required local-listener escalation. Full required gate then passed on Node26.13.1/PG16: MCP559 tests and service905 tests, all types/build/catalog checks. Evidence .generated/checks/2026-11-14T03-22-46.040Z-b20c92d3/summary.json; log /tmp/center-safe-api-merge-check.log.
 - Parent requested a separate combined SDK307+308 candidate compatibility run before release. This merge gate uses the currently locked core6.4.0; candidate evidence will be reported separately. Parent retains responsibility for PR merge after CI.
+
+## Center and Juicescan sharing
+## Plan refinement
+- **Objective:** Give Center and Juicescan distinctive, readable share artwork and expose chain-local project previews at stable explorer links while people reach the published IPFS application.
+- **System fit:** Center owns the HTTP routes and release pointer. The Juicebox project renderer supplies the Juicescan PNG and matching metadata with chain-local IPFS resolution. Center’s configured Bendystraw adapter provides a fallback. The static explorer links back to Center.
+- **Reuse and simplicity:** Reuse the release URL, validated chain list, indexer and fixed-origin media renderer. Serve static raster home cards and use a branded fallback when data or images cannot be read. Keep browser and preview responses distinct in caches.
+- **Evidence and unknowns:** Today the homepage has no share metadata and inspect redirects even for link bots; the IPFS gateway sometimes refuses crawlers. Validate the new destination before advancing the current pinned release.
+- **Verification:** Inspect the actual full-size and thumbnail PNGs. Test browser and representative link-bot requests, numeric and slug chains, invalid input, escaped and missing project text, upstream failures, fixed image type, server build, and deployed responses.
+- **Resource budget:** Reuse one media renderer with bounded fixed-origin requests and existing SDK identity reads. Generate the two static assets once. Metadata and PNG each have an eight-request concurrency cap. Project lookups use a three-second deadline across both sources. No user wallets or protocol writes.
+- [x] Reviewed full-size and thumbnail artwork, crawler and browser route behavior, and the Banny Network preview. Focused homepage, application, share and size tests passed.
+- [x] Verified that Filebase and Pinata pinned the merged Juicescan release 48391e8 and made its stable explorer route the directory destination.
+
+### Share release review
+
+The directory and chat-enabled homepage transfer 4,727 and 5,234 gzip bytes respectively. Browser navigation stays separate from the bot response through the User-Agent cache key. Production smoke checks use the exact Base project name, image signature and new IPFS destination.

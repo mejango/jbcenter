@@ -25,6 +25,7 @@ import {
   homepageHeaders,
   homepageHtml,
 } from "./homepage.js";
+import { mountShare } from "./share.js";
 import { mountAssets } from "./rest/web/assets.js";
 import { Metrics } from "./observability.js";
 import { createIpfsGateway } from "./ipfsGateway.js";
@@ -60,7 +61,7 @@ import {
 import type { Intent, JbcenterEnv } from "./types.js";
 import { mountRestSite, type RestSite } from "./rest/site.js";
 import { llmsIndex, skillFile } from "./llms.js";
-import { INSPECT_CHAINS, JUICESCAN_URL } from "./directory.js";
+import { JUICESCAN_URL } from "./directory.js";
 import { mountChat, type ChatRuntime } from "./chat/route.js";
 import { originsForEnvironment } from "./firstParty.js";
 export { originsForEnvironment } from "./firstParty.js";
@@ -482,18 +483,7 @@ export function createApp(
     "Cache-Control": "public, max-age=300",
     "X-Content-Type-Options": "nosniff",
   }));
-  // Stable cross-site links follow the same reviewed deployment as the directory.
-  app.get("/inspect/:chain/:project", (c) => {
-    const chain = c.req.param("chain");
-    const project = c.req.param("project");
-    if (!Object.values(INSPECT_CHAINS).some(({ slug }) => slug === chain)
-      || !/^[1-9]\d{0,15}$/.test(project)
-      || !Number.isSafeInteger(Number(project))) {
-      return c.text("Use a supported chain slug and a positive safe-integer project ID.", 400);
-    }
-    c.header("Cache-Control", "public, max-age=300");
-    return c.redirect(`${JUICESCAN_URL}#${chain}:${project}`, 302);
-  });
+  mountShare(app, options.rest?.readShareProject);
   mountAssets(app, "", homepageAssets(options.chat?.page));
 
   app.get("/healthz", (c) => c.json({ ok: true }));

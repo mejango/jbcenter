@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <title>Juicebox Center</title>
+  <desc>Apps, guides and tools for Juicebox V6, beside a lightning bolt on a printed circuit.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <rect x="2" y="2" width="2" height="2" fill="#91a087" opacity=".24"/>
+    </pattern>
+    <clipPath id="board"><rect x="715" width="485" height="630"/></clipPath>
+  </defs>
+  <rect width="1200" height="630" fill="#f5f4ef"/>
+  <g font-family="Menlo, 'Liberation Mono', monospace" fill="#272b26">
+    <g font-size="133" font-weight="bold" letter-spacing="-7">
+      <text x="57" y="212">Juicebox</text>
+      <text x="57" y="346">Center</text>
+    </g>
+    <path d="M64 415H649" fill="none" stroke="#939b8e" stroke-width="2"/>
+    <text x="61" y="477" font-size="42" letter-spacing="-1">Apps, guides and tools</text>
+    <text x="61" y="531" font-size="42" letter-spacing="-1">for Juicebox V6.</text>
+  </g>
+  <g clip-path="url(#board)">
+    <rect x="715" width="485" height="630" fill="#193d2b"/>
+    <rect x="715" width="485" height="630" fill="url(#grid)"/>
+    <g fill="none" stroke="#729477" stroke-width="3" stroke-linejoin="round">
+      <path d="M710 88h107l54 54v67h31m-192-94h95l45 45v73h52m-192 120h54l51-51h51"/>
+      <path d="M1074 244h29l46-46h83m-166 62h47l43-43h63m-166 59h69l42-42h63"/>
+      <path d="M810 686V493l78-78v-39m-54 305V506l76-76v-55m-52 305V519l74-74v-70"/>
+      <path d="M1059 367h30l55 55v93l62 62m-156-192h30l45 45v96l74 74"/>
+      <path d="M981-12v132l-32 32v36m52-200v141l-34 34v25"/>
+    </g>
+    <g fill="#193d2b" stroke="#a9b999" stroke-width="3">
+      <circle cx="902" cy="209" r="5"/><circle cx="902" cy="233" r="5"/><circle cx="866" cy="302" r="5"/>
+      <circle cx="1074" cy="244" r="5"/><circle cx="1066" cy="260" r="5"/><circle cx="1053" cy="212" r="5"/>
+      <circle cx="888" cy="376" r="5"/><circle cx="910" cy="375" r="5"/><circle cx="932" cy="375" r="5"/>
+      <circle cx="1059" cy="367" r="5"/><circle cx="1050" cy="385" r="5"/>
+      <circle cx="949" cy="188" r="5"/><circle cx="967" cy="188" r="5"/>
+    </g>
+    <path fill="#f5cd4b" d="M1042 106 870 331h87l-71 191 204-259h-99z"/>
+  </g>
+</svg>
