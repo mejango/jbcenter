@@ -28,6 +28,7 @@ describe("public social previews", () => {
     expect(center.equals(explorer)).toBe(false);
     expect(HOMEPAGE_HTML).toContain('property="og:image" content="https://juicebox.center/share/center.png"');
     expect(HOMEPAGE_HTML).toContain('content="summary_large_image"');
+    expect(HOMEPAGE_HTML).toContain('href="https://juicebox.center/inspect"');
     const human = await app.request("/inspect");
     const twitter = await app.request("/inspect", bot);
     expect(human.headers.get("location")).toBe(JUICESCAN_URL);

@@ -225,4 +225,9 @@ Shared resources: /Users/jango/Documents/jb/v6/evm/AGENTS.md, /Users/jango/Docum
 - **Evidence and unknowns:** Today the homepage has no share metadata and inspect redirects even for link bots; the IPFS gateway sometimes refuses crawlers. Validate the new destination before advancing the current pinned release.
 - **Verification:** Inspect the actual full-size and thumbnail PNGs. Test browser and representative link-bot requests, numeric and slug chains, invalid input, escaped and missing project text, upstream failures, fixed image type, server build, and deployed responses.
 - **Resource budget:** Reuse one media renderer with bounded fixed-origin requests and existing SDK identity reads. Generate the two static assets once. Metadata and PNG each have an eight-request concurrency cap. Project lookups use a three-second deadline across both sources. No user wallets or protocol writes.
-- [ ] Review artwork and routes, run release checks, verify both crawler and visitor responses in production.
+- [x] Reviewed full-size and thumbnail artwork, crawler and browser route behavior, and the Banny Network preview. Focused homepage, application, share and size tests passed.
+- [x] Verified that Filebase and Pinata pinned the merged Juicescan release 48391e8 and made its stable explorer route the directory destination.
+
+### Share release review
+
+The directory and chat-enabled homepage transfer 4,727 and 5,234 gzip bytes respectively. Browser navigation stays separate from the bot response through the User-Agent cache key. Production smoke checks use the exact Base project name, image signature and new IPFS destination.

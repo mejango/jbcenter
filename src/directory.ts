@@ -46,12 +46,12 @@ export const INSPECT_CHAINS: Record<number, { slug: string; name: string }> = {
   421614: { slug: "arbsep", name: "Arbitrum Sepolia" }, 11155420: { slug: "opsep", name: "Optimism Sepolia" },
 };
 
-// Published from merged Juicescan 32f0361, pinned by Filebase and Pinata.
+// Published from merged Juicescan 48391e8, pinned by Filebase and Pinata.
 // Update the CID only after confirming a newer published one, not a local build hash.
 // The host must serve the site with no content policy that blocks RPC, and Center gives this
 // origin the explorer's RPC allowance. inbrowser.link verifies the CID in the browser.
 export const JUICESCAN_URL =
-  "https://bafybeihx7oo5ce67kr64eo4gksm2avgcodm7obq2ua27uwzbkt4rf2sxay.ipfs.inbrowser.link/";
+  "https://bafybeibgxvqnhdamsf7bo3ntlnfvu4kvfzxcdfvplx3qqq4t27ekt6z52i.ipfs.inbrowser.link/";
 
 const V6 = "https://github.com/Bananapus/version-6";
 const CENTER = "https://github.com/mejango/jbcenter";
@@ -102,7 +102,7 @@ export const directorySections: readonly DirectorySection[] = [
           {
             name: "Juicescan",
             need: "inspect any project",
-            url: JUICESCAN_URL,
+            url: "https://juicebox.center/inspect",
             agentNote: "Current project values, contracts, and transaction tools. https://juicebox.center/inspect/:chain/:projectId redirects to one project, for example /inspect/basesep/1.",
           },
           { name: "Succulent", need: "follow activity", url: "https://succulent.money" },
