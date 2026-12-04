@@ -231,3 +231,18 @@ Shared resources: /Users/jango/Documents/jb/v6/evm/AGENTS.md, /Users/jango/Docum
 ### Share release review
 
 The directory and chat-enabled homepage transfer 4,727 and 5,234 gzip bytes respectively. Browser navigation stays separate from the bot response through the User-Agent cache key. Production smoke checks use the exact Base project name, image signature and new IPFS destination.
+
+## Explorer preview cache isolation
+
+## Plan refinement
+- **Objective:** The same explorer URL must open the pinned application for browsers and return preview metadata for link crawlers, whichever requests it first.
+- **System fit:** Center chooses the response using the user agent. Railway served a cached browser redirect to Twitterbot despite Vary. Control storage at Center’s two negotiated routes.
+- **Reuse and simplicity:** Keep Vary and enforce private, no-store on redirects, rich previews and fallback previews with the existing shared cache directive. Keep independent PNG caches.
+- **Evidence and unknowns:** Production returned a cached 302 for subsequent Twitterbot requests on the bare explorer, chain slug and numeric project URLs. The previous response lifetime was 300 seconds.
+- **Verification:** Assert cache headers and status in Hono tests, run required release checks, then repeatedly alternate browser, Twitterbot, Slack and Discord requests on unchanged public paths after old caches expire.
+- **Resource budget:** Single directive change and removal of the fallback lifetime override. Use the existing route tests and reuse production smoke checks.
+- [x] Focused regression tests cover private redirects, normal and fallback crawler pages, and public image responses.
+
+### Cache fix review
+
+All seven share tests passed. The release gate and post-merge checks alternate clients on the same URL through the actual CDN.
