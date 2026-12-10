@@ -71,6 +71,61 @@ describe("public social previews", () => {
     expect(readProject).not.toHaveBeenCalled();
   });
 
+  it("opens the exact shop item and unfurls its verified name and card", async () => {
+    const collection = "0x" + "ab".repeat(20);
+    const item = collection + "-31";
+    const path = "/inspect/base/4?item=" + item.toUpperCase();
+    const destination = JUICESCAN_URL + "#base:4/shop/item-" + item;
+    const human = await app.request(path);
+    expect(human.headers.get("location")).toBe(destination);
+    expect(fetch).not.toHaveBeenCalled();
+
+    const branded = await (await app.request("/share/center.png")).arrayBuffer();
+    const upstream = vi.fn(async (url: string | URL) => String(url).includes("format=json")
+      ? Response.json({ name: "Limited <Print>", tagline: "Shop at Pool" })
+      : new Response(branded, { headers: { "Content-Type": "image/png" } }));
+    vi.stubGlobal("fetch", upstream);
+    const preview = await app.request(path, bot);
+    expect(preview.headers.get("cache-control")).toBe("private, no-store");
+    const html = await preview.text();
+    expect(html).toContain('property="og:title" content="Limited &lt;Print&gt; | Juicescan"');
+    expect(html).toContain('name="twitter:description" content="Shop at Pool"');
+    expect(html).toContain(`href="${destination}"`);
+    const card = `/inspect/8453/4/card.png?item=${item}`;
+    expect(html).toContain(`property="og:url" content="https://juicebox.center/inspect/8453/4?item=${item}"`);
+    expect(html).toContain(`property="og:image" content="https://juicebox.center${card}"`);
+    expect((await checkPng(await app.request(card))).equals(Buffer.from(branded))).toBe(true);
+    const renderer = `https://juicebox.money/api/project-og/8453/4?site=juicescan&item=31&collection=${collection}`;
+    expect(upstream.mock.calls.map(([url]) => String(url))).toEqual([renderer + "&format=json", renderer]);
+    expect(readProject).not.toHaveBeenCalled();
+  });
+
+  it("retains a cold shop name that takes longer to resolve than a plain project's budget", async () => {
+    vi.stubGlobal("fetch", async (_url: URL, init: RequestInit) => {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 3100);
+        init.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(init.signal?.reason); }, { once: true });
+      });
+      return Response.json({ name: "Work Station" });
+    });
+    const item = "0x" + "ab".repeat(20) + "-5";
+    const html = await (await app.request("/inspect/base/4?item=" + item, bot)).text();
+    expect(html).toContain('property="og:title" content="Work Station | Juicescan"');
+  });
+
+  it("falls back to the requested item number and rejects malformed or ambiguous links", async () => {
+    const collection = "0x" + "12".repeat(20);
+    const html = await (await app.request(`/inspect/base/4?item=${collection}-2`, bot)).text();
+    expect(html).toContain("Shop item #2 | Project #4 on Base");
+    expect(readProject).not.toHaveBeenCalled();
+    for (const suffix of ["", "-1", collection + "-0", collection + "-01", collection + "-10000000000000000",
+      collection + "-1&item=" + collection + "-2"]) {
+      for (const path of ["/inspect/base/4", "/inspect/base/4/card.png"]) {
+        expect((await app.request(path + "?item=" + suffix)).status).toBe(400);
+      }
+    }
+  });
+
   it("keeps the correct project link and identity when the indexer is unavailable", async () => {
     readProject.mockRejectedValueOnce(new Error("offline"));
     const fallback = await app.request("/inspect/arb/1", bot);

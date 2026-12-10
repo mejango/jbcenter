@@ -37,20 +37,34 @@ function projectRef(c: Context) {
   const chain = c.req.param("chain"), project = c.req.param("project");
   if (!project || !/^[1-9]\d{0,15}$/.test(project) || !Number.isSafeInteger(Number(project))) return null;
   const entry = Object.entries(INSPECT_CHAINS).find(([id, info]) => id === chain || info.slug === chain);
-  return entry ? { chainId: Number(entry[0]), ...entry[1], projectId: Number(project) } : null;
+  if (!entry) return null;
+  const items = c.req.queries("item");
+  const [key, collection, tier] = items?.[0]?.toLowerCase().match(/^(0x[0-9a-f]{40})-([1-9]\d{0,15})$/) ?? [];
+  const item = key && collection && tier && items?.length === 1 && Number.isSafeInteger(Number(tier))
+    ? { key, collection, tier } : null;
+  if (items && !item) return null;
+  return { chainId: Number(entry[0]), ...entry[1], projectId: Number(project), item };
 }
 
-const invalid = (c: Context) => c.text("Use a supported chain and a positive safe-integer project ID.", 400);
+type ShareRef = NonNullable<ReturnType<typeof projectRef>>;
+const invalid = (c: Context) => c.text("Use a supported chain, a positive project ID, and a valid shop item when specified.", 400);
 const clean = (s: string | null | undefined, cap: number) => s?.replace(/\s+/gu, " ").trim().slice(0, cap);
 const png = (bytes: Uint8Array, maxAge: number) => new Response(bytes as BodyInit, { headers: {
   "Content-Type": "image/png", "Cache-Control": `public, max-age=${maxAge}`, "X-Content-Type-Options": "nosniff",
 } });
 
 /** Only the known renderer can supply these bytes. It owns the bounded decoding of project artwork. */
-const projectCardUrl = (chain: number, project: number) => `https://juicebox.money/api/project-og/${chain}/${project}?site=juicescan`;
+function projectCardUrl({ chainId, projectId, item }: ShareRef) {
+  const query = new URLSearchParams({ site: "juicescan" });
+  if (item) {
+    query.set("item", item.tier);
+    query.set("collection", item.collection);
+  }
+  return `https://juicebox.money/api/project-og/${chainId}/${projectId}?${query}`;
+}
 
-async function projectCard(chain: number, project: number): Promise<Buffer | null> {
-  const response = await fetch(projectCardUrl(chain, project), {
+async function projectCard(ref: ShareRef): Promise<Buffer | null> {
+  const response = await fetch(projectCardUrl(ref), {
     redirect: "error", signal: AbortSignal.timeout(8_000),
   });
   const reader = response.body?.getReader();
@@ -81,20 +95,22 @@ export function mountShare(app: Hono<any>, readProject?: ReadShareProject) {
   // A slow image service must never hold navigation or accumulate unbounded work.
   let rendering = 0;
   const reading = new Map<string, Promise<ProjectIdentity | null>>();
-  function identity(chain: number, id: number) {
-    const key = `${chain}:${id}`;
+  function identity(ref: ShareRef) {
+    const key = projectCardUrl(ref);
     const pending = reading.get(key);
     if (pending) return pending;
     if (reading.size >= 8) return null;
-    const signal = AbortSignal.timeout(3000);
+    // A cold shop card resolves its live inventory and IPFS metadata before returning a name.
+    const timeoutMs = ref.item ? 5000 : 2000;
+    const signal = AbortSignal.timeout(ref.item ? timeoutMs : 3000);
     const result = (async () => {
       // The PNG and JSON share the same exact-chain resolver, including metadata whose indexed name is empty.
-      const data = await fetchJson(projectCardUrl(chain, id) + "&format=json",
-        { signal, timeoutMs: 2000, maxBytes: 16_384 }).catch(() => null);
+      const data = await fetchJson(key + "&format=json",
+        { signal, timeoutMs, maxBytes: 16_384 }).catch(() => null);
       if (data && typeof data === "object" && "name" in data && typeof data.name === "string" && data.name.trim()) {
         return { name: data.name, projectTagline: "tagline" in data && typeof data.tagline === "string" ? data.tagline : null, description: null };
       }
-      return readProject ? await readProject(chain, id, signal).catch(() => null) : null;
+      return readProject && !ref.item ? await readProject(ref.chainId, ref.projectId, signal).catch(() => null) : null;
     })().finally(() => reading.delete(key));
     reading.set(key, result);
     return result;
@@ -105,7 +121,7 @@ export function mountShare(app: Hono<any>, readProject?: ReadShareProject) {
     if (rendering >= 8) return png(explorer, 30);
     rendering++;
     try {
-      const bytes = await projectCard(ref.chainId, ref.projectId).catch(() => null);
+      const bytes = await projectCard(ref).catch(() => null);
       return bytes ? png(bytes, 900) : png(explorer, 30);
     } finally { rendering--; }
   });
@@ -121,13 +137,16 @@ export function mountShare(app: Hono<any>, readProject?: ReadShareProject) {
     if (!ref) return invalid(c);
     c.header("Vary", "User-Agent");
     c.header("Cache-Control", navigationCache);
-    const destination = `${JUICESCAN_URL}#${ref.slug}:${ref.projectId}`;
+    const itemKey = ref.item?.key;
+    const destination = `${JUICESCAN_URL}#${ref.slug}:${ref.projectId}` + (itemKey ? `/shop/item-${itemKey}` : "");
     if (!bots.test(c.req.header("User-Agent") ?? "")) return c.redirect(destination, 302);
-    const data = await identity(ref.chainId, ref.projectId);
-    const label = `Project #${ref.projectId} on ${ref.name}`;
+    const data = await identity(ref);
+    const project = `Project #${ref.projectId} on ${ref.name}`;
+    const label = ref.item ? `Shop item #${ref.item.tier} | ${project}` : project;
     const name = clean(data?.name, 100);
     const description = clean(data?.projectTagline, 220) || clean(data?.description, 220) || `${label}. ${EXPLORER_DESCRIPTION}`;
     const path = `/inspect/${ref.chainId}/${ref.projectId}`;
-    return preview(c, `${name || label} | Juicescan`, description, path, path + "/card.png", destination);
+    const query = itemKey ? `?item=${itemKey}` : "";
+    return preview(c, `${name || label} | Juicescan`, description, path + query, path + "/card.png" + query, destination);
   });
 }

@@ -246,3 +246,34 @@ The directory and chat-enabled homepage transfer 4,727 and 5,234 gzip bytes resp
 ### Cache fix review
 
 All seven share tests passed. The release gate and post-merge checks alternate clients on the same URL through the actual CDN.
+
+# Juicescan item share links
+
+## Plan refinement
+
+- **Objective:** Share an individual Juicescan shop item through the public inspect URL with a matching item preview and click-through destination.
+- **System fit:** Center owns crawler detection and browser redirects. Juicebox renders trusted item text and images. Juicescan owns item discovery, payment and settlement.
+- **Reuse and simplicity:** Extend the existing inspect routes and bounded project renderer lookup with the validated hook and tier identity. Preserve existing project links and fallbacks.
+- **Evidence and unknowns:** Origin/main d79585e scopes current previews to projects. Juicescan and the Juicebox renderer are independently updated to understand the same tuple. Resolution may fail if the item or its metadata is unavailable.
+- **Verification:** Exercise humans, bots, canonical links, PNG upstream selection, malformed IDs and upstream fallback using the share route suite. Check TypeScript and inspect the diff.
+- **Resource budget:** Reuse the checked dependency locks and scope initial verification to the changed routes. Coordinate the two client interfaces directly.
+
+- [x] Preserve item identity in browser links and social previews.
+- [x] Verify valid, unavailable and malformed item links against the established route behavior.
+
+## Review
+
+On Node 26.13.1 all 57 share and app route tests passed, including cases for exact item PNG and JSON routing, canonical URLs, immediate human navigation, missing metadata and malformed keys. TypeScript, production build and diff checks passed. Release sequencing requires publishing the Juicescan build, updating the verified directory CID and deploying the matching Juicebox renderer and Center routes.
+
+## Plan refinement
+
+- **Objective:** Establish the cross-service behavior for Banny Network's Work Station under cold renderer conditions.
+- **System fit:** The real Base item requires a project and inventory read before the renderer can name it. Center currently abandons that read before completion on both measured cold requests. The HTTP integration harness connects the existing Center handler to the real Juicebox handler, preserving cancellation budgets and real read-only upstream data.
+- **Reuse and simplicity:** Allow item metadata five seconds within the existing eight-concurrent-reader limit and keep project metadata on its existing timeout. Keep the existing eight-second image deadline unless the independent cold image test shows a need.
+- **Evidence and unknowns:** In two independent uncached renderer processes, item JSON succeeded at 2.189s and 2.171s. Center served generic text after 2.003s and 2.005s. PNGs matched the known item image on both requests.
+- **Verification:** Add a delayed item metadata regression. Repeat the cross-service smoke with cold JSON and independently cold PNG, browser/canonical destinations and image dimensions. Re-run share/app tests, typecheck and production build.
+- **Resource budget:** Use sequential local GET handlers against the real public read-only endpoints, one selected item, separate fresh processes and no deployment.
+
+## Review
+
+The real Base project 4, tier 5 resolved as Work Station in 2.682s with a fresh renderer and a 5s item metadata budget. An independently cold 1200 × 630 PNG rendered in 2.276s within the existing 8s image budget. The bytes in both runs matched the Juicescan preview (SHA-256 86d8d7937c353e836ad6c4d67fc985ac2f6d2c3413a40ee9f75ee73bf1cb27c3). The human route returned the item-specific Juicescan hash in 2ms. Both integration runs used the local handlers and real external reads. All 58 share/app tests, TypeScript, production build and diff checks passed.
