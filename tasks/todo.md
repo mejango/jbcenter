@@ -293,3 +293,19 @@ The real Base project 4, tier 5 resolved as Work Station in 2.682s with a fresh 
 ### Review
 
 Filebase and Pinata pinned the same content address. The exact e165e29 release passed all 3,128 Juicescan unit tests and 164 browser checks. Both public gateways delivered byte-identical copies of the index, entry script, stylesheet, manifest and four checked feature modules. A public browser checkout of the SOS tier showed 100 GLAMSTERDAMNED for 0.01 ETH. All 63 focused Center route and directory tests and the production build passed.
+
+## Plan refinement
+
+- **Objective:** Serve the verified Juicescan wallet and Relayr progress release on official inspector, project and item links.
+- **System fit:** The immutable build owns payment progress. Center owns the single official inspector destination and preserves the project and tier fragments.
+- **Reuse and simplicity:** Use the existing public-build settings, production publisher, Filebase and Pinata, shared inspector URL and normal deployment.
+- **Evidence and unknowns:** Source head 5d71140 is under review. Verify the actual merged revision and its final content address before changing Center.
+- **Verification:** Run exact-source gates, check both pins and served wallet and Relayr chunks, and exercise the public project and shop route after Center deploys. Browser checks use read-only quotes or local fixtures.
+- **Resource budget:** Reuse installed dependencies and existing tests. One immutable client upload and one reviewed pointer update.
+
+- [x] Verify the merged build and gateway bytes.
+- [ ] Verify official routing after deployment.
+
+### Review
+
+Juicescan b253ef1 passed 3,144 unit tests and 168 browser tests. The 59 runtime files, including the new destination proof module, matched the merged build at each of two gateways. Both providers pinned bafybeiaqymz3qaqiinhzd2rz6i4vyzs6xhzlvhvkhiqjomnlokhs6tqjiq. The immutable client kept the browser responsive with a delayed receipt and retained the expected SOS tier quote.
