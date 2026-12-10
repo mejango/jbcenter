@@ -277,3 +277,19 @@ On Node 26.13.1 all 57 share and app route tests passed, including cases for exa
 ## Review
 
 The real Base project 4, tier 5 resolved as Work Station in 2.682s with a fresh renderer and a 5s item metadata budget. An independently cold 1200 × 630 PNG rendered in 2.276s within the existing 8s image budget. The bytes in both runs matched the Juicescan preview (SHA-256 86d8d7937c353e836ad6c4d67fc985ac2f6d2c3413a40ee9f75ee73bf1cb27c3). The human route returned the item-specific Juicescan hash in 2ms. Both integration runs used the local handlers and real external reads. All 58 share/app tests, TypeScript, production build and diff checks passed.
+
+## Plan refinement
+
+- **Objective:** Publish the verified Juicescan pay minimum update on the official project and item links.
+- **System fit:** Center's directory owns the immutable browser destination for /inspect. The API and crawler rendering use the shared directory pointer.
+- **Reuse and simplicity:** Change the existing pointer and its source reference once the two independent pins and served static bytes agree.
+- **Evidence and unknowns:** Prior CID bafybeifmwwqhsyohhkgcwhpdwmfr3gkexuli3a2lfesp4hltfxpsfzuje4 came from Juicescan c67ec78. Await its checked successor CID and main commit.
+- **Verification:** Check directory and inspector routes, run the normal Center release checks, and verify the official live redirect to the new CID for the Ethereum SOS project and item.
+- **Resource budget:** One pointer update, existing tests and official CI. Use the existing deployment without a wallet operation.
+
+- [x] Verify the immutable client and update the directory.
+- [ ] Verify the official project and item redirects following rollout.
+
+### Review
+
+Filebase and Pinata pinned the same content address. The exact e165e29 release passed all 3,128 Juicescan unit tests and 164 browser checks. Both public gateways delivered byte-identical copies of the index, entry script, stylesheet, manifest and four checked feature modules. A public browser checkout of the SOS tier showed 100 GLAMSTERDAMNED for 0.01 ETH. All 63 focused Center route and directory tests and the production build passed.
