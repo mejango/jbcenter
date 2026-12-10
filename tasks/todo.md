@@ -309,3 +309,20 @@ Filebase and Pinata pinned the same content address. The exact e165e29 release p
 ### Review
 
 Juicescan b253ef1 passed 3,144 unit tests and 168 browser tests. The 59 runtime files, including the new destination proof module, matched the merged build at each of two gateways. Both providers pinned bafybeiaqymz3qaqiinhzd2rz6i4vyzs6xhzlvhvkhiqjomnlokhs6tqjiq. The immutable client kept the browser responsive with a delayed receipt and retained the expected SOS tier quote.
+
+## Plan refinement
+
+- **Objective:** Direct official inspector, project and item links to the tested Juicescan payout review and attribution release.
+- **System fit:** Juicescan owns the review and activity wording. Center provides one immutable inspector URL shared by project links and item deep links.
+- **Reuse and simplicity:** Update the single existing Juicescan URL and source annotation once both pins and served runtime assets are verified.
+- **Evidence and unknowns:** Center main 2c5983f currently serves Juicescan b253ef1. Record the newly merged client revision and verified CID before changing the pointer.
+- **Verification:** Compare public bytes to the exact production build, run Center route tests and CI, and check the public inspector, project and item redirects after deployment.
+- **Resource budget:** Reuse existing tests, gateway checks and the normal deployment path. Preserve the existing release if verification fails.
+
+- [x] Verify both client pins and served bytes.
+- [ ] Verify the new official routes after rollout.
+
+### Review
+
+Filebase and Pinata both pinned the production build of Juicescan a0cb0ae. All 59 runtime assets matched byte for byte through the public Center and Filebase gateways. The Juicescan release passed the hosted unit, coverage and browser checks, including 168 production browser tests.
+A read-only browser fixture against the immutable release showed the payout minimum, ordinary confirmation after agreement, the initiator link and completed wallet steps. Center’s build and all 63 directory, application and share route checks passed.
