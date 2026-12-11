@@ -353,3 +353,16 @@ Juicescan 562f426 passed release CI. Filebase and Pinata pinned CID bafybeic4aux
 - [x] Verify immutable release bytes, then update and test the official link.
 
 Review: Filebase and Pinata pinned Juicescan 59ae5c5 at bafybeibcbtwe2d4qtagldbvpsgxhcduy652aasa5u4vnd66cz6qbiuth7y. Both public gateways served all 63 verified files. The public SOS Owner tab showed jango.eth and excluded the former owner’s delegate and edit action. Center’s build and 63 directory, app and share route tests passed.
+
+## Plan refinement
+
+- **Objective:** Point the official inspector, project and shop links at the verified payment preview, activity, reserved-split and multi-chain treasury release.
+- **System fit:** Center's directory provides the common URL for project detail and shop item links.
+- **Reuse and simplicity:** Update the existing Juicescan URL and comment once the merged client release is verified.
+- **Evidence and unknowns:** Require matching Filebase and Pinata roots and compare both gateways with the local release build.
+- **Verification:** Run Center's build and directory, application and share route tests. Follow the public project and item routes after deployment.
+- **Resource budget:** Reuse the existing publish tooling and tests. One pointer update.
+
+- [x] Verify both pins and gateway bytes; update the official link and test the Center routes.
+
+Review: Juicescan PRs #178 and #179 merged into 42f4118. Filebase and Pinata returned the same CID. Both public gateways served all 63 files byte for byte. The deployed SOS Funds tab listed Ethereum, Optimism, Base and Arbitrum for payouts and surplus allowances. The Rulesets and Owner tabs reflected the zero reserved rate. Center’s build and 63 directory, app and share tests passed.
