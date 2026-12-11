@@ -340,3 +340,16 @@ A read-only browser fixture against the immutable release showed the payout mini
 ### Review
 
 Juicescan 562f426 passed release CI. Filebase and Pinata pinned CID bafybeic4auxfs2ak3sadk5u3gphobj6ay67aydg4hgk4pzi3bdo5b3a6wi, and both gateways serve the release assets. Center's build and 63 directory, app and share tests passed with this pointer.
+
+## Plan refinement
+
+- **Objective:** Publish the official Juicescan release that displays current project owners and their verified grants.
+- **System fit:** The directory defines the one target used by inspector, project and item routes.
+- **Reuse and simplicity:** Update the existing URL and release revision after public byte verification.
+- **Evidence and unknowns:** Verify the merged Juicescan build on both pinning providers and gateways before moving the official link.
+- **Verification:** Run Center's build, directory and route tests and follow the live redirects after deployment.
+- **Resource budget:** Use existing CI, publishing tools, route coverage and one directory value.
+
+- [x] Verify immutable release bytes, then update and test the official link.
+
+Review: Filebase and Pinata pinned Juicescan 59ae5c5 at bafybeibcbtwe2d4qtagldbvpsgxhcduy652aasa5u4vnd66cz6qbiuth7y. Both public gateways served all 63 verified files. The public SOS Owner tab showed jango.eth and excluded the former owner’s delegate and edit action. Center’s build and 63 directory, app and share route tests passed.
