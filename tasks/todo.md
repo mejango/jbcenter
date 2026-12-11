@@ -326,3 +326,17 @@ Juicescan b253ef1 passed 3,144 unit tests and 168 browser tests. The 59 runtime 
 
 Filebase and Pinata both pinned the production build of Juicescan a0cb0ae. All 59 runtime assets matched byte for byte through the public Center and Filebase gateways. The Juicescan release passed the hosted unit, coverage and browser checks, including 168 production browser tests.
 A read-only browser fixture against the immutable release showed the payout minimum, ordinary confirmation after agreement, the initiator link and completed wallet steps. Center’s build and all 63 directory, application and share route checks passed.
+
+## Plan refinement
+
+- **Objective:** Point the official inspector at the verified Juicescan release with accurate holder cash-out availability.
+- **System fit:** The directory owns the public inspector pointer and preserves project and item deep links.
+- **Reuse and simplicity:** Change the existing directory entry after verifying the immutable build at both providers.
+- **Evidence and unknowns:** Wait for Juicescan main, matching pins and both gateway byte checks.
+- **Verification:** Build Center, test directory and inspect routes, then check live production redirects.
+- **Resource budget:** Use the existing release process and update the single pointer once.
+- [ ] Publish and verify the official inspector pointer.
+
+### Review
+
+Juicescan 562f426 passed release CI. Filebase and Pinata pinned CID bafybeic4auxfs2ak3sadk5u3gphobj6ay67aydg4hgk4pzi3bdo5b3a6wi, and both gateways serve the release assets. Center's build and 63 directory, app and share tests passed with this pointer.
