@@ -366,3 +366,15 @@ Review: Filebase and Pinata pinned Juicescan 59ae5c5 at bafybeibcbtwe2d4qtagldbv
 - [x] Verify both pins and gateway bytes; update the official link and test the Center routes.
 
 Review: Juicescan PRs #178 and #179 merged into 42f4118. Filebase and Pinata returned the same CID. Both public gateways served all 63 files byte for byte. The deployed SOS Funds tab listed Ethereum, Optimism, Base and Arbitrum for payouts and surplus allowances. The Rulesets and Owner tabs reflected the zero reserved rate. Center’s build and 63 directory, app and share tests passed.
+
+## Plan refinement
+
+- **Objective:** Point Center’s official inspector link at the verified Juicescan treasury spacing release.
+- **System fit:** The shared directory URL owns routing from the inspector, project and shared shop links.
+- **Reuse and simplicity:** Change the current content identifier in one place after both providers report the same pin.
+- **Evidence and unknowns:** Confirm merged Juicescan source, matching gateway bytes and rendered CSS before changing the live URL.
+- **Verification:** Run inspector routing tests and the build. Verify all three production redirects and the crawler preview after deployment.
+- **Resource budget:** Reuse existing gateway, browser and routing probes. The previous immutable release stays available.
+- [ ] Update and verify the official inspector.
+
+Review: Filebase and Pinata returned the same CID for the merged Juicescan build. The immutable site showed the new 8px and 16px spacing on desktop and mobile. All 63 inspector, directory and share tests and the production build passed.
