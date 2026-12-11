@@ -51,7 +51,7 @@ export const INSPECT_CHAINS: Record<number, { slug: string; name: string }> = {
 // The host must serve the site with no content policy that blocks RPC, and Center gives this
 // origin the explorer's RPC allowance. inbrowser.link verifies the CID in the browser.
 export const JUICESCAN_URL =
-  "https://bafybeih3lmbpixakrdziq5plr3xlrhiwdo4tmkaqn45uqu6picwgm76mni.ipfs.inbrowser.link/";
+  "https://bafybeif2fhuppqugkna5ukiebdcozw72lvo57lvxrnvwbrcqeaz2bkat7y.ipfs.inbrowser.link/";
 
 const V6 = "https://github.com/Bananapus/version-6";
 const CENTER = "https://github.com/mejango/jbcenter";
