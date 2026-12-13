@@ -100,6 +100,45 @@ describe("public social previews", () => {
     expect(readProject).not.toHaveBeenCalled();
   });
 
+  it("opens a shared feed row and unfurls its activity card", async () => {
+    const tx = "0x" + "cd".repeat(32);
+    const activity = "8453:" + tx;
+    const path = "/inspect/base/4?activity=8453:" + tx.toUpperCase().replace("0X", "0x");
+    const destination = JUICESCAN_URL + "?activity=" + activity + "#base:4";
+    expect((await app.request(path)).headers.get("location")).toBe(destination);
+
+    const branded = await (await app.request("/share/center.png")).arrayBuffer();
+    const upstream = vi.fn(async (url: string | URL) => String(url).includes("format=json")
+      ? Response.json({ name: "Bought Hat", tagline: "By payer.eth for 0.01 ETH on Pool" })
+      : new Response(branded, { headers: { "Content-Type": "image/png" } }));
+    vi.stubGlobal("fetch", upstream);
+    const html = await (await app.request(path, bot)).text();
+    expect(html).toContain('property="og:title" content="Bought Hat | Juicescan"');
+    expect(html).toContain('name="twitter:description" content="By payer.eth for 0.01 ETH on Pool"');
+    expect(html).toContain(`href="${destination}"`);
+    const card = `/inspect/8453/4/card.png?activity=${activity}`;
+    expect(html).toContain(`property="og:url" content="https://juicebox.center/inspect/8453/4?activity=${activity}"`);
+    expect(html).toContain(`property="og:image" content="https://juicebox.center${card}"`);
+    expect((await checkPng(await app.request(card))).equals(Buffer.from(branded))).toBe(true);
+    const renderer = `https://juicebox.money/api/project-og/8453/4?site=juicescan&activity=${encodeURIComponent(activity)}`;
+    expect(upstream.mock.calls.map(([url]) => String(url))).toEqual([renderer + "&format=json", renderer]);
+    expect(readProject).not.toHaveBeenCalled();
+  });
+
+  it("drops a malformed or ambiguous activity and keeps the plain project link", async () => {
+    const tx = "0x" + "cd".repeat(32);
+    for (const bad of ["", "8453", "0:" + tx, "8453:" + tx.slice(0, -1), "8453:" + tx + "0", "x:" + tx, "8453:" + tx + "&activity=10:" + tx]) {
+      const human = await app.request("/inspect/base/4?activity=" + bad);
+      expect(human.status).toBe(302);
+      expect(human.headers.get("location")).toBe(JUICESCAN_URL + "#base:4");
+    }
+    const html = await (await app.request("/inspect/base/4?activity=bad", bot)).text();
+    expect(html).toContain('property="og:image" content="https://juicebox.center/inspect/8453/4/card.png"');
+    const item = "0x" + "ab".repeat(20) + "-3";
+    expect((await app.request(`/inspect/base/4?item=${item}&activity=8453:${tx}`)).headers.get("location"))
+      .toBe(JUICESCAN_URL + "#base:4/shop/item-" + item);
+  });
+
   it("retains a cold shop name that takes longer to resolve than a plain project's budget", async () => {
     vi.stubGlobal("fetch", async (_url: URL, init: RequestInit) => {
       await new Promise<void>((resolve, reject) => {

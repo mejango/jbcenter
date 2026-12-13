@@ -43,7 +43,12 @@ function projectRef(c: Context) {
   const item = key && collection && tier && items?.length === 1 && Number.isSafeInteger(Number(tier))
     ? { key, collection, tier } : null;
   if (items && !item) return null;
-  return { chainId: Number(entry[0]), ...entry[1], projectId: Number(project), item };
+  // A shared feed row, `<chainId>:<txHash>` as Juicescan writes it; anything else is dropped.
+  const activities = c.req.queries("activity");
+  const [, rowChain, txHash] = !item && activities?.length === 1
+    ? activities[0]?.match(/^([1-9]\d{0,9}):(0x[\da-f]{64})$/i) ?? [] : [];
+  const activity = rowChain && txHash ? `${rowChain}:${txHash.toLowerCase()}` : null;
+  return { chainId: Number(entry[0]), ...entry[1], projectId: Number(project), item, activity };
 }
 
 type ShareRef = NonNullable<ReturnType<typeof projectRef>>;
@@ -54,12 +59,13 @@ const png = (bytes: Uint8Array, maxAge: number) => new Response(bytes as BodyIni
 } });
 
 /** Only the known renderer can supply these bytes. It owns the bounded decoding of project artwork. */
-function projectCardUrl({ chainId, projectId, item }: ShareRef) {
+function projectCardUrl({ chainId, projectId, item, activity }: ShareRef) {
   const query = new URLSearchParams({ site: "juicescan" });
   if (item) {
     query.set("item", item.tier);
     query.set("collection", item.collection);
   }
+  if (activity) query.set("activity", activity);
   return `https://juicebox.money/api/project-og/${chainId}/${projectId}?${query}`;
 }
 
@@ -100,9 +106,10 @@ export function mountShare(app: Hono<any>, readProject?: ReadShareProject) {
     const pending = reading.get(key);
     if (pending) return pending;
     if (reading.size >= 8) return null;
-    // A cold shop card resolves its live inventory and IPFS metadata before returning a name.
-    const timeoutMs = ref.item ? 5000 : 2000;
-    const signal = AbortSignal.timeout(ref.item ? timeoutMs : 3000);
+    // A cold shop or activity card resolves its live inventory, transaction and IPFS metadata before returning a name.
+    const slow = ref.item || ref.activity;
+    const timeoutMs = slow ? 5000 : 2000;
+    const signal = AbortSignal.timeout(slow ? timeoutMs : 3000);
     const result = (async () => {
       // The PNG and JSON share the same exact-chain resolver, including metadata whose indexed name is empty.
       const data = await fetchJson(key + "&format=json",
@@ -110,7 +117,7 @@ export function mountShare(app: Hono<any>, readProject?: ReadShareProject) {
       if (data && typeof data === "object" && "name" in data && typeof data.name === "string" && data.name.trim()) {
         return { name: data.name, projectTagline: "tagline" in data && typeof data.tagline === "string" ? data.tagline : null, description: null };
       }
-      return readProject && !ref.item ? await readProject(ref.chainId, ref.projectId, signal).catch(() => null) : null;
+      return readProject && !slow ? await readProject(ref.chainId, ref.projectId, signal).catch(() => null) : null;
     })().finally(() => reading.delete(key));
     reading.set(key, result);
     return result;
@@ -138,15 +145,16 @@ export function mountShare(app: Hono<any>, readProject?: ReadShareProject) {
     c.header("Vary", "User-Agent");
     c.header("Cache-Control", navigationCache);
     const itemKey = ref.item?.key;
-    const destination = `${JUICESCAN_URL}#${ref.slug}:${ref.projectId}` + (itemKey ? `/shop/item-${itemKey}` : "");
+    const destination = `${JUICESCAN_URL}${ref.activity ? `?activity=${ref.activity}` : ""}#${ref.slug}:${ref.projectId}`
+      + (itemKey ? `/shop/item-${itemKey}` : "");
     if (!bots.test(c.req.header("User-Agent") ?? "")) return c.redirect(destination, 302);
     const data = await identity(ref);
     const project = `Project #${ref.projectId} on ${ref.name}`;
-    const label = ref.item ? `Shop item #${ref.item.tier} | ${project}` : project;
+    const label = ref.item ? `Shop item #${ref.item.tier} | ${project}` : ref.activity ? `Activity | ${project}` : project;
     const name = clean(data?.name, 100);
     const description = clean(data?.projectTagline, 220) || clean(data?.description, 220) || `${label}. ${EXPLORER_DESCRIPTION}`;
     const path = `/inspect/${ref.chainId}/${ref.projectId}`;
-    const query = itemKey ? `?item=${itemKey}` : "";
+    const query = itemKey ? `?item=${itemKey}` : ref.activity ? `?activity=${ref.activity}` : "";
     return preview(c, `${name || label} | Juicescan`, description, path + query, path + "/card.png" + query, destination);
   });
 }

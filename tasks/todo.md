@@ -1,3 +1,14 @@
+# Shared Juicescan activity links (2026-12-13)
+
+Resources: /Users/jango/Documents/jb/v6/evm/AGENTS.md, /Users/jango/Documents/jb/v6/evm/workflow/ponytail/SKILL.md, /Users/jango/Documents/jb/v6/evm/docs/PLAN_REFINEMENT.md; local AGENTS.md, tasks/lessons.md.
+
+- **Objective:** `/inspect/:chain/:project?activity=<chainId>:<txHash>` (Juicescan #192's row links) opens that row: humans go to `JUICESCAN_URL?activity=...#slug:id`, crawlers get the juicebox.money activity card and its title and byline.
+- **System fit:** `src/share.ts` only. A malformed or repeated `activity` is dropped (the plain project link still works); `item` wins when both are given, as on juicebox.money.
+- **Verification:** `test/share.test.ts` (valid passes through to redirect, metadata and card; invalid dropped); typecheck and `npm run check` against disposable PostgreSQL 16.
+
+- [x] Accept, forward and render `activity`
+- [x] Tests and full gate
+
 # Center protocol-only cleanup
 
 Shared resources: /Users/jango/Documents/jb/v6/evm/AGENTS.md, /Users/jango/Documents/jb/v6/evm/workflow/ponytail/SKILL.md and README.md, /Users/jango/Documents/jb/v6/evm/docs/PLAN_REFINEMENT.md, root tasks/lessons.md. Local AGENTS.md and mcp/AGENTS.md apply.
