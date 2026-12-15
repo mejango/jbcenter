@@ -46,12 +46,12 @@ export const INSPECT_CHAINS: Record<number, { slug: string; name: string }> = {
   421614: { slug: "arbsep", name: "Arbitrum Sepolia" }, 11155420: { slug: "opsep", name: "Optimism Sepolia" },
 };
 
-// Published from merged Juicescan 93169a7, pinned by Filebase.
+// Published from merged Juicescan 1d10ed4, pinned by Filebase.
 // Update the CID only after confirming a newer published one, not a local build hash.
 // The host must serve the site with no content policy that blocks RPC, and Center gives this
 // origin the explorer's RPC allowance. inbrowser.link verifies the CID in the browser.
 export const JUICESCAN_URL =
-  "https://bafybeif3xfk3zsb7tlu5im5yblbsjz4wwfeixdk4caibu7ye45xgbjallu.ipfs.inbrowser.link/";
+  "https://bafybeigwpskksni4rgxl7gr6wxnfxxylvfqszgd5zzwtlvwir4mcdyk2yy.ipfs.inbrowser.link/";
 
 const V6 = "https://github.com/Bananapus/version-6";
 const CENTER = "https://github.com/mejango/jbcenter";
